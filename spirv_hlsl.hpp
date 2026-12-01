@@ -462,6 +462,17 @@ private:
 	// "hlsl.texdecl.<type>.<vecsize>" UserTypeGOOGLE marker, or 0 when absent.
 	unsigned get_declared_texture_vecsize(uint32_t image_id) const;
 
+	// Narrow-fetch bookkeeping for declared texture types.  When every consumer
+	// of a fetch/read result extracts a single literal component, the call is
+	// materialized as the declared narrow type under the result's own name and
+	// extractvalue lanes are rewritten here (lanes beyond the declared width
+	// become zero literals), so no auxiliary wide composite is emitted.
+	bool composite_used_whole(uint32_t id, Op creator_op);
+	bool handle_narrow_fetch_extract(const Instruction &instruction);
+	static const char *texdecl_zero_literal(SPIRType::BaseType basetype);
+	std::unordered_map<uint32_t, bool> narrow_fetch_whole_use;
+	std::unordered_map<uint32_t, unsigned> narrow_fetch_lanes;
+
 	std::vector<TypeID> composite_selection_workaround_types;
 
 	std::string get_inner_entry_point_name() const;

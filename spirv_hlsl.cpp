@@ -4537,9 +4537,8 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 		// The SPIR-V IR materializes sample/fetch results as a vec4 of the
 		// component type, while the declared HLSL texture (e.g.
 		// Texture2D<float2>) returns the declared narrow type.  The unused
-		// lanes are undefined in the IR, so widening the call back to the
-		// IR's vector width is a sound materialization and keeps the
-		// decompiled HLSL well-typed.  Gather already returns a vec4.
+		// lanes are undefined in the IR; zeros are sound values.  Gather
+		// already returns a vec4.
 		uint32_t image_id = combined_image ? combined_image->image : img;
 		auto sampled_itr = sampled_image_to_image.find(img);
 		if (sampled_itr != end(sampled_image_to_image))
@@ -4562,28 +4561,40 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 		}
 		unsigned declared_vecsize = get_declared_texture_vecsize(image_id);
 		auto &res_type = get<SPIRType>(result_type);
+		bool narrow_emitted = false;
 		if (declared_vecsize > 0 && declared_vecsize < res_type.vecsize && !gather)
 		{
-			// HLSL has no vector constructor from a differently sized vector
-			// (float4(float2) is invalid), so materialize the declared-width
-			// call first and rebuild the IR's vec4 result per component.  The
-			// extra lanes are undefined in the IR; zeros are sound values.
 			auto narrow_type = res_type;
 			narrow_type.vecsize = declared_vecsize;
-			string aux = join("_", id, "_decl");
-			statement(type_to_glsl(narrow_type), " ", aux, " = ", expr, ";");
-			static const char *component_names[] = { ".x", ".y", ".z", ".w" };
-			string wide = type_to_glsl(res_type) + "(";
-			for (uint32_t comp = 0; comp < res_type.vecsize; comp++)
+			if (composite_used_whole(id, op))
 			{
-				wide += comp ? ", " : "";
-				wide += comp < declared_vecsize ? aux + component_names[comp] :
-				                                  res_type.basetype == SPIRType::Float ? "0.0" : "0";
+				// The whole IR vec4 is consumed somewhere (phi/select/store/...),
+				// so the call must be widened, but the declared-width call can
+				// live inside the constructor: a single variable, no auxiliary
+				// declaration.
+				string wide = type_to_glsl(res_type) + "(";
+				wide += expr;
+				for (uint32_t comp = declared_vecsize; comp < res_type.vecsize; comp++)
+					wide += join(", ", texdecl_zero_literal(res_type.basetype));
+				wide += ")";
+				expr = wide;
 			}
-			wide += ")";
-			expr = wide;
+			else
+			{
+				// Every consumer pulls out a single literal component, so
+				// materialize the declared-width call under the result's own
+				// name and let handle_narrow_fetch_extract rewrite extracts;
+				// lanes beyond the declared width become zero literals.
+				uint32_t narrow_type_id = ir.increase_bound_by(1);
+				auto &new_type = set<SPIRType>(narrow_type_id, narrow_type);
+				new_type.self = narrow_type_id;
+				emit_op(narrow_type_id, id, expr, false, false);
+				narrow_fetch_lanes[id] = declared_vecsize;
+				narrow_emitted = true;
+			}
 		}
-		emit_op(result_type, id, expr, forward, false);
+		if (!narrow_emitted)
+			emit_op(result_type, id, expr, forward, false);
 	}
 
 	for (auto &inherit : inherited_expressions)
@@ -6323,6 +6334,11 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 	    (append_store_chains.count(ops[1]) || consume_load_chains.count(ops[1])))
 		return;
 
+	// Extracts from narrow-fetch results rewrite to the declared-width variable
+	// (or a zero literal for lanes beyond the declared width).
+	if (handle_narrow_fetch_extract(instruction))
+		return;
+
 	// Folded Append()/Consume() call sites and their helper instructions are
 	// emitted by the rewrite paths; suppress the raw forms.
 
@@ -7781,6 +7797,100 @@ unsigned CompilerHLSL::get_declared_texture_vecsize(uint32_t image_id) const
 		return 0;
 	unsigned vecsize = strtoul(body.c_str() + dot + 1, nullptr, 10);
 	return (vecsize >= 1 && vecsize <= 4) ? vecsize : 0;
+}
+
+const char *CompilerHLSL::texdecl_zero_literal(SPIRType::BaseType basetype)
+{
+	switch (basetype)
+	{
+	case SPIRType::Float:
+	case SPIRType::Double:
+	case SPIRType::Half:
+		return "0.0";
+	case SPIRType::UInt:
+	case SPIRType::UShort:
+		return "0u";
+	case SPIRType::Boolean:
+		return "false";
+	default:
+		return "0";
+	}
+}
+
+bool CompilerHLSL::composite_used_whole(uint32_t id, Op creator_op)
+{
+	auto itr = narrow_fetch_whole_use.find(id);
+	if (itr != end(narrow_fetch_whole_use))
+		return itr->second;
+
+	bool whole = false;
+	for (auto blk_id : current_function->blocks)
+	{
+		auto &block = get<SPIRBlock>(blk_id);
+		for (auto &instr : block.ops)
+		{
+			if (!instr.length)
+				continue;
+			auto *iops = stream(instr);
+			for (uint32_t arg = 0; arg < instr.length; arg++)
+			{
+				if (iops[arg] != id)
+					continue;
+				// The fetch result's own defining instruction carries the id
+				// at the result-id position; skip it (SSA guarantees no other
+				// instruction defines this id).
+				if (static_cast<Op>(instr.op) == creator_op && arg == 1)
+					continue;
+				// A single-literal extract of the fetch result stays narrow.
+				if (static_cast<Op>(instr.op) == OpCompositeExtract && instr.length == 4 && arg == 2)
+					continue;
+				whole = true;
+				break;
+			}
+			if (whole)
+				break;
+		}
+		if (whole)
+			break;
+	}
+
+	narrow_fetch_whole_use[id] = whole;
+	return whole;
+}
+
+bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
+{
+	if (static_cast<Op>(instruction.op) != OpCompositeExtract || instruction.length != 4)
+		return false;
+
+	auto ops = stream(instruction);
+	auto itr = narrow_fetch_lanes.find(ops[2]);
+	if (itr == end(narrow_fetch_lanes))
+		return false;
+
+	uint32_t result_type = ops[0];
+	uint32_t id = ops[1];
+	uint32_t comp = ops[3];
+	auto &res_type = get<SPIRType>(result_type);
+
+	string expr;
+	if (comp < itr->second)
+	{
+		expr = to_enclosed_expression(ops[2]);
+		if (itr->second > 1)
+			expr += join(".", index_to_swizzle(comp));
+	}
+	else
+	{
+		// Lanes beyond the declared width are undefined in the IR; zeros are
+		// sound values and match what the widened composite would have held.
+		expr = texdecl_zero_literal(res_type.basetype);
+	}
+
+	// Extracts are pure, so forward like the regular composite-extract path.
+	bool forward = forced_temporaries.find(id) == end(forced_temporaries);
+	emit_op(result_type, id, expr, forward);
+	return true;
 }
 
 bool CompilerHLSL::is_user_type_structured(uint32_t id) const
