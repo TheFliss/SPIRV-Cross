@@ -312,10 +312,26 @@ string CompilerHLSL::image_type_hlsl_modern(const SPIRType &type, uint32_t id)
 	if (typed_load && interlocked_resources.count(id))
 		rw = "RasterizerOrdered";
 
+	// Multisampled textures carry their sample count out of band through a
+	// UserTypeGOOGLE marker ("texture2dms.N") since OpTypeImage cannot express
+	// it.  Render the explicit count like DXC does: Texture2DMS<float4, 4>.
+	string sample_count_arg;
+	if (type.image.ms && id)
+	{
+		const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+		const char *marker = "texture2dms.";
+		if (user_type.compare(0, strlen(marker), marker) == 0)
+		{
+			unsigned count = strtoul(user_type.c_str() + strlen(marker), nullptr, 10);
+			if (count > 0)
+				sample_count_arg = join(", ", count);
+		}
+	}
+
 	return join(rw, "Texture", dim, ms, arrayed, "<",
 	            typed_load ? image_format_to_type(type.image.format, imagetype.basetype) :
 	                         join(type_to_glsl(imagetype), components),
-	            ">");
+	            sample_count_arg, ">");
 }
 
 string CompilerHLSL::image_type_hlsl_legacy(const SPIRType &type, uint32_t /*id*/)
