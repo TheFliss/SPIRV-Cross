@@ -243,6 +243,36 @@ private:
 	// OpSampledImage results whose image operand carries a declared texel
 	// width marker; used to widen sample results back to the IR vector width.
 	std::unordered_map<uint32_t, uint32_t> sampled_image_to_image;
+
+	bool is_user_type_append(uint32_t id) const;
+	bool is_user_type_consume(uint32_t id) const;
+	std::string get_structured_view_subtype(uint32_t id) const;
+
+	// AppendStructuredBuffer / ConsumeStructuredBuffer reconstruction: the
+	// counter image variables carry a "hlsl.counterof.<var>" marker linking
+	// them to the structured buffer.  The DXC codegen patterns (atomic +-1 on
+	// the counter followed by a whole-element store/load) are folded into
+	// Append()/Consume() calls; plain RWStructuredBuffer counters fold into
+	// IncrementCounter().
+	void scan_append_consume_patterns();
+	bool emit_append_store(const uint32_t *ops, uint32_t length);
+	bool emit_consume_load(const uint32_t *ops, uint32_t length);
+
+	std::unordered_map<uint32_t, uint32_t> pending_append_atomic;    // atomic id -> buffer var
+	std::unordered_map<uint32_t, uint32_t> pending_consume_atomic;   // atomic id -> buffer var
+	std::unordered_map<uint32_t, uint32_t> pending_increment_atomic; // atomic id -> buffer var
+	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> pending_consume_index; // sub id -> {atomic id, buffer var}
+	struct AppendConsumeChain
+	{
+		uint32_t atomic_id = 0;
+		uint32_t buffer_var = 0;
+		uint32_t pointee_type = 0; // append: the chain's pointee type id
+		std::string member_suffix; // consume: the chain's member suffix (".v")
+	};
+	std::unordered_map<uint32_t, AppendConsumeChain> append_store_chains; // chain id -> chain info
+	std::unordered_map<uint32_t, AppendConsumeChain> consume_load_chains; // chain id -> chain info
+	std::unordered_set<uint32_t> append_consume_counters_to_hide;
+	uint32_t get_structured_buffer_element_type(uint32_t var_id) const;
 	std::string image_type_hlsl_modern(const SPIRType &type, uint32_t id);
 	std::string image_type_hlsl_legacy(const SPIRType &type, uint32_t id);
 	uint32_t input_vertices_from_execution_mode(SPIREntryPoint &execution) const;

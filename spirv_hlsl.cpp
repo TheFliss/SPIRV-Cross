@@ -2997,7 +2997,11 @@ void CompilerHLSL::emit_buffer_block(const SPIRVariable &var)
 		};
 
 		std::string type_name;
-		if (is_user_type_structured(var.self))
+		if (is_user_type_append(var.self))
+			type_name = join("AppendStructuredBuffer<", to_structuredbuffer_subtype_name(type), ">");
+		else if (is_user_type_consume(var.self))
+			type_name = join("ConsumeStructuredBuffer<", to_structuredbuffer_subtype_name(type), ">");
+		else if (is_user_type_structured(var.self))
 			type_name = join(is_readonly ? "" : is_interlocked ? "RasterizerOrdered" : "RW", "StructuredBuffer<", to_structuredbuffer_subtype_name(type), ">");
 		else
 			type_name = is_readonly ? "ByteAddressBuffer" : is_interlocked ? "RasterizerOrderedByteAddressBuffer" : "RWByteAddressBuffer";
@@ -5904,6 +5908,21 @@ void CompilerHLSL::emit_access_chain(const Instruction &instruction)
 
 void CompilerHLSL::emit_atomic(const uint32_t *ops, uint32_t length, Op op)
 {
+	// Folded append/consume counter atomics are emitted by the Append() and
+	// Consume() call sites instead.
+	if (pending_append_atomic.count(ops[1]) || pending_consume_atomic.count(ops[1]))
+		return;
+
+	if ((op == OpAtomicIAdd || op == OpAtomicIIncrement) && pending_increment_atomic.count(ops[1]))
+	{
+		// RWStructuredBuffer::IncrementCounter() returns the pre-increment
+		// counter, matching the atomic's old-value semantics.
+		uint32_t result_type = ops[0];
+		uint32_t id = ops[1];
+		set<SPIRExpression>(id, join(to_name(pending_increment_atomic[id]), ".IncrementCounter()"), result_type, true);
+		return;
+	}
+
 	const char *atomic_op = nullptr;
 
 	string value_expr;
@@ -6291,6 +6310,22 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 	auto ops = stream(instruction);
 	auto opcode = static_cast<Op>(instruction.op);
 	uint32_t length = instruction.length;
+
+	// Folded Append()/Consume() call sites and their helper instructions are
+	// emitted by the rewrite paths; suppress the raw forms.
+	if (opcode == OpStore && emit_append_store(ops, length))
+		return;
+	if (opcode == OpLoad && emit_consume_load(ops, length))
+		return;
+	if (opcode == OpISub && pending_consume_index.count(ops[1]))
+		return;
+	if ((opcode == OpAccessChain || opcode == OpInBoundsAccessChain) &&
+	    (append_store_chains.count(ops[1]) || consume_load_chains.count(ops[1])))
+		return;
+
+	// Folded Append()/Consume() call sites and their helper instructions are
+	// emitted by the rewrite paths; suppress the raw forms.
+
 
 #define HLSL_BOP(op) emit_binary_op(ops[0], ops[1], ops[2], ops[3], #op)
 #define HLSL_BOP_CAST(op, type) \
@@ -7538,6 +7573,7 @@ void CompilerHLSL::validate_shader_model()
 string CompilerHLSL::compile()
 {
 	ir.fixup_reserved_names();
+	scan_append_consume_patterns();
 
 	// Do not deal with ES-isms like precision, older extensions and such.
 	options.es = false;
@@ -7756,10 +7792,325 @@ bool CompilerHLSL::is_user_type_structured(uint32_t id) const
 		const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
 		return user_type.compare(0, 16, "structuredbuffer") == 0 ||
 		       user_type.compare(0, 18, "rwstructuredbuffer") == 0 ||
+		       user_type.compare(0, 22, "appendstructuredbuffer") == 0 ||
+		       user_type.compare(0, 23, "consumestructuredbuffer") == 0 ||
 		       user_type.compare(0, 35, "globallycoherent rwstructuredbuffer") == 0 ||
 		       user_type.compare(0, 33, "rasterizerorderedstructuredbuffer") == 0;
 	}
 	return false;
+}
+
+bool CompilerHLSL::is_user_type_append(uint32_t id) const
+{
+	if (!hlsl_options.preserve_structured_buffers)
+		return false;
+	const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+	static const char *marker = "appendstructuredbuffer.";
+	return user_type.compare(0, strlen(marker), marker) == 0;
+}
+
+bool CompilerHLSL::is_user_type_consume(uint32_t id) const
+{
+	if (!hlsl_options.preserve_structured_buffers)
+		return false;
+	const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+	static const char *marker = "consumestructuredbuffer.";
+	return user_type.compare(0, strlen(marker), marker) == 0;
+}
+
+uint32_t CompilerHLSL::get_structured_buffer_element_type(uint32_t var_id) const
+{
+	auto &block_type = get<SPIRType>(get<SPIRVariable>(var_id).basetype);
+	if (block_type.member_types.empty())
+		return 0;
+	auto &array_type = get<SPIRType>(block_type.member_types.front());
+	if (array_type.parent_type)
+		return array_type.parent_type;
+	if (!array_type.member_types.empty())
+		return array_type.member_types.front();
+	return array_type.self;
+}
+
+std::string CompilerHLSL::get_structured_view_subtype(uint32_t id) const
+{
+	const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+	static const char *markers[] = { "appendstructuredbuffer.", "consumestructuredbuffer.", "structuredbuffer." };
+	for (auto *marker : markers)
+		if (user_type.compare(0, strlen(marker), marker) == 0)
+			return user_type.substr(strlen(marker));
+	return "";
+}
+
+void CompilerHLSL::scan_append_consume_patterns()
+{
+	if (!hlsl_options.preserve_structured_buffers)
+		return;
+
+	// Counter image variables carry a "hlsl.counterof.<var>" marker linking
+	// them to the structured buffer they belong to.
+	std::unordered_map<uint32_t, uint32_t> counter_parent;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &) {
+		const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+		const char *marker = "hlsl.counterof.";
+		if (user_type.compare(0, strlen(marker), marker) == 0)
+		{
+			uint32_t parent = strtoul(user_type.c_str() + strlen(marker), nullptr, 10);
+			if (parent && (is_user_type_append(parent) || is_user_type_consume(parent) || is_user_type_structured(parent)))
+				counter_parent[id] = parent;
+		}
+	});
+	if (counter_parent.empty())
+		return;
+
+	auto walk_instructions = [&](const std::function<void(const Instruction &)> &fn) {
+		ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
+			for (auto& block_id : func.blocks)
+			{
+				auto &block = std::as_const(*this).get<SPIRBlock>(block_id);
+				for (auto &instr : block.ops)
+					fn(instr);
+			}
+		});
+	};
+
+	// Pass 1: texel pointers and reference counts (for pattern validation).
+	std::unordered_map<uint32_t, uint32_t> texel_pointer_image;
+	std::unordered_map<uint32_t, uint32_t> use_count;
+	walk_instructions([&](const Instruction &instr) {
+		auto *ops = stream(instr);
+		if (instr.op == OpImageTexelPointer)
+			texel_pointer_image[ops[1]] = ops[2];
+		for (uint32_t i = 0; i < instr.length; i++)
+			use_count[ops[i]]++;
+	});
+
+	// Pass 2: classify the counter atomics.  DXC lowers Append() into
+	// "atomic +1, store at the old value", Consume() into
+	// "atomic -1, load at old - 1", and SM 6.6 IncrementCounter() into
+	// "atomic +1" with the result used as the element index.
+	struct Rewrite
+	{
+		uint32_t parent;
+		uint32_t counter_var;
+	};
+	std::unordered_map<uint32_t, Rewrite> atomic_append, atomic_consume, atomic_increment;
+	std::unordered_map<uint32_t, uint32_t> atomic_counter_var;
+	walk_instructions([&](const Instruction &instr) {
+		auto *ops = stream(instr);
+		if (instr.op != OpAtomicIAdd && instr.op != OpAtomicIIncrement && instr.op != OpAtomicIDecrement)
+			return;
+
+		uint32_t pointer_id = instr.op == OpAtomicIAdd ? ops[2] : 0;
+		auto ptr_itr = texel_pointer_image.find(pointer_id);
+		if (ptr_itr == end(texel_pointer_image))
+			return;
+		auto parent_itr = counter_parent.find(ptr_itr->second);
+		if (parent_itr == end(counter_parent))
+			return;
+
+		uint32_t counter_var = ptr_itr->second;
+		uint32_t buffer_var = parent_itr->second;
+		atomic_counter_var[ops[1]] = counter_var;
+
+		bool is_inc = instr.op == OpAtomicIIncrement;
+		bool is_dec = instr.op == OpAtomicIDecrement;
+		if (instr.op == OpAtomicIAdd)
+		{
+			uint32_t addend = evaluate_constant_u32(ops[5]);
+			is_inc = addend == 1;
+			is_dec = addend == 0xFFFFFFFFu;
+		}
+
+		if (is_inc)
+		{
+			if (is_user_type_append(buffer_var))
+				atomic_append[ops[1]] = { buffer_var, counter_var };
+			else
+				atomic_increment[ops[1]] = { buffer_var, counter_var };
+		}
+		else if (is_dec && is_user_type_consume(buffer_var))
+			atomic_consume[ops[1]] = { buffer_var, counter_var };
+	});
+
+	// Pass 3: the consume index fixup (old - 1 == post-decrement value).
+	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> consume_index; // sub id -> {atomic id, buffer var}
+	walk_instructions([&](const Instruction &instr) {
+		if (instr.op != OpISub || instr.length < 4)
+			return;
+		auto *ops = stream(instr);
+		auto itr = atomic_consume.find(ops[2]);
+		if (itr == end(atomic_consume) || evaluate_constant_u32(ops[3]) != 1)
+			return;
+		consume_index[ops[1]] = { ops[2], itr->second.parent };
+	});
+
+	// Pass 4: whole-element access chains through append/consume buffers.
+	walk_instructions([&](const Instruction &instr) {
+		if (instr.op != OpAccessChain && instr.op != OpInBoundsAccessChain)
+			return;
+		auto *ops = stream(instr);
+		uint32_t base = ops[2];
+		auto *base_var = std::as_const(*this).maybe_get<SPIRVariable>(base);
+		if (!base_var)
+			return;
+		uint32_t element_type_id = get_structured_buffer_element_type(base);
+		for (uint32_t i = 3; i < instr.length; i++)
+		{
+			auto aitr = atomic_append.find(ops[i]);
+			if (aitr != end(atomic_append) && aitr->second.parent == base)
+			{
+				AppendConsumeChain info;
+				info.atomic_id = ops[i];
+				info.buffer_var = base;
+				info.pointee_type = get_pointee_type_id(ops[0]);
+				append_store_chains[ops[1]] = info;
+			}
+			auto citr = consume_index.find(ops[i]);
+			if (citr != end(consume_index) && citr->second.second == base)
+			{
+				// Render the static member path following the dynamic index
+				// (e.g. ".v"), so member extracts stay valid on the
+				// Consume() element value.
+				std::string member_suffix;
+				uint32_t walk_type = element_type_id;
+				for (uint32_t j = i + 1; j < instr.length; j++)
+				{
+					uint32_t index = evaluate_constant_u32(ops[j]);
+					auto &ty = std::as_const(*this).get<SPIRType>(walk_type);
+					if (ty.basetype == SPIRType::Struct && index < ty.member_types.size())
+					{
+						auto &member_name = get_member_name(walk_type, index);
+						member_suffix += ".";
+						member_suffix += member_name.empty() ? join("_m", index) : member_name;
+						walk_type = ty.member_types[index];
+					}
+				}
+				AppendConsumeChain info;
+				info.atomic_id = citr->second.first;
+				info.buffer_var = base;
+				info.member_suffix = member_suffix;
+				consume_load_chains[ops[1]] = info;
+			}
+		}
+	});
+
+	// Pass 5: validate the patterns; anything unexpected (extra uses, missing
+	// consumers) falls back to the default atomic rendering.
+	auto erase_append = [&](uint32_t atomic_id) {
+		atomic_append.erase(atomic_id);
+	};
+	auto erase_consume = [&](uint32_t atomic_id) {
+		atomic_consume.erase(atomic_id);
+		for (auto itr = begin(consume_index); itr != end(consume_index);)
+		{
+			if (itr->second.first == atomic_id)
+				itr = consume_index.erase(itr);
+			else
+				++itr;
+		}
+	};
+	auto validated = [&](uint32_t id, uint32_t expected_uses) { return use_count[id] - 1 == expected_uses; };
+	for (auto &entry : atomic_append)
+	{
+		bool ok = validated(entry.first, 1);
+		for (auto &chain : append_store_chains)
+			if (chain.second.atomic_id == entry.first)
+				ok = ok && validated(chain.first, 1);
+		if (!ok)
+			erase_append(entry.first);
+	}
+	for (auto &entry : atomic_consume)
+	{
+		bool ok = validated(entry.first, 1);
+		for (auto &sub : consume_index)
+			if (sub.second.first == entry.first)
+			{
+				ok = ok && validated(sub.first, 1);
+				for (auto &chain : consume_load_chains)
+					if (chain.second.atomic_id == entry.first)
+						ok = ok && validated(chain.first, 1);
+			}
+		if (!ok)
+			erase_consume(entry.first);
+	}
+	for (auto &entry : atomic_increment)
+		if (!validated(entry.first, 1))
+			atomic_increment.erase(entry.first);
+
+	// Commit the rewrites; hide the counter resources whose atomics were all
+	// folded (D3D12 keeps the counter inside the UAV's descriptor, the HLSL
+	// type system has no declaration for it).
+	std::unordered_map<uint32_t, uint32_t> total, folded;
+	for (auto &entry : atomic_counter_var)
+		total[entry.second]++;
+	for (auto &entry : atomic_append)
+		folded[entry.second.counter_var]++;
+	for (auto &entry : atomic_consume)
+		folded[entry.second.counter_var]++;
+	for (auto &entry : atomic_increment)
+		folded[entry.second.counter_var]++;
+	// Hide a counter when every atomic on it folds into a valid HLSL call;
+	// the counter is internal to the D3D12 UAV descriptor and has no HLSL
+	// declaration of its own.
+	std::unordered_map<uint32_t, uint32_t> folded_count;
+	for (auto &e : atomic_append)
+		folded_count[e.second.counter_var]++;
+	for (auto &e : atomic_consume)
+		folded_count[e.second.counter_var]++;
+	for (auto &e : atomic_increment)
+		folded_count[e.second.counter_var]++;
+	for (auto &entry : total)
+		if (folded_count[entry.first] == entry.second)
+		{
+			append_consume_counters_to_hide.insert(entry.first);
+			set_remapped_variable_state(entry.first, true);
+		}
+
+	for (auto &e : atomic_append)
+		pending_append_atomic[e.first] = e.second.parent;
+	for (auto &e : atomic_consume)
+		pending_consume_atomic[e.first] = e.second.parent;
+	for (auto &e : atomic_increment)
+		pending_increment_atomic[e.first] = e.second.parent;
+	for (auto &e : consume_index)
+		pending_consume_index[e.first] = { e.second.first, e.second.second };
+}
+
+bool CompilerHLSL::emit_append_store(const uint32_t *ops, uint32_t length)
+{
+	auto itr = append_store_chains.find(ops[0]);
+	if (itr == end(append_store_chains))
+		return false;
+	uint32_t parent = itr->second.buffer_var;
+
+	// A member store writes the payload's single leaf; Append() writes the
+	// whole element, so wrap the value in the element struct when the chain
+	// targets the member instead of the element.
+	string value_expr = to_expression(ops[1]);
+	uint32_t element_type_id = get_structured_buffer_element_type(parent);
+	auto &pointee = get<SPIRType>(itr->second.pointee_type);
+	if (element_type_id && get<SPIRType>(element_type_id).basetype == SPIRType::Struct && pointee.self != element_type_id)
+	{
+		string subtype = get_structured_view_subtype(parent);
+		if (!subtype.empty())
+			value_expr = join(subtype, "(", value_expr, ")");
+	}
+	statement(to_name(parent), ".Append(", value_expr, ");");
+	return true;
+}
+
+bool CompilerHLSL::emit_consume_load(const uint32_t *ops, uint32_t length)
+{
+	auto itr = consume_load_chains.find(ops[2]);
+	if (itr == end(consume_load_chains))
+		return false;
+	uint32_t parent = itr->second.buffer_var;
+
+	// A member store writes the payload's single leaf
+	// Keep the member suffix the chain walks (e.g. ".v") so extracts from the
+	// loaded member stay valid against the Consume() element value.
+	set<SPIRExpression>(ops[1], join(to_name(parent), ".Consume()", itr->second.member_suffix), ops[0], true);
+	return true;
 }
 
 void CompilerHLSL::cast_to_variable_store(uint32_t target_id, std::string &expr, const SPIRType &expr_type)
