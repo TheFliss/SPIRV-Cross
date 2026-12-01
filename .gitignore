@@ -5,6 +5,9 @@
 *.d
 *.txt
 /build
+/builds
+/cmakebuilds
+/no-public
 /test
 /spirv-cross
 /obj
