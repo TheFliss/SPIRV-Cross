@@ -4596,7 +4596,7 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 		{
 			auto narrow_type = res_type;
 			narrow_type.vecsize = declared_vecsize;
-			if (composite_used_whole(id, op))
+			if (composite_used_whole(id, op, res_type))
 			{
 				// The whole IR vec4 is consumed somewhere (phi/select/store/...),
 				// so the call must be widened, but the declared-width call can
@@ -4620,6 +4620,7 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 				new_type.self = narrow_type_id;
 				emit_op(narrow_type_id, id, expr, false, false);
 				narrow_fetch_lanes[id] = declared_vecsize;
+				narrow_fetch_basetypes[id] = narrow_type.basetype;
 				narrow_emitted = true;
 			}
 		}
@@ -6418,6 +6419,17 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 	}
 	case OpBitcast:
 	{
+		// Remember same-width integer bitcasts (Int/UInt, Short/UShort,
+		// Int64/UInt64 pairs): they commute with extraction, so the store
+		// path can strip them and narrow-extract rewrites can sink them.
+		auto &out_type = get<SPIRType>(ops[0]);
+		auto &in_type = expression_type(ops[2]);
+		if (is_sign_only_int_pair(out_type, in_type))
+			same_width_bitcasts[ops[1]] = ops[2];
+		// A bitcast directly on a narrow fetch result participates in the
+		// narrow-extract rewrite below.
+		if (narrow_fetch_lanes.count(ops[2]))
+			narrow_bitcast_lanes[ops[1]] = ops[2];
 		auto bitcast_type = get_bitcast_type(ops[0], ops[2]);
 		if (bitcast_type == CompilerHLSL::TypeNormal)
 			CompilerGLSL::emit_instruction(instruction);
@@ -6983,15 +6995,21 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 	{
 		auto *var = maybe_get_backing_variable(ops[0]);
 
+		// Same-width integer bitcasts and splat composites feeding the write
+		// render to the expression they wrap; the narrowing remap below
+		// reproduces the stored lanes, so e.g.
+		// int4((uint4(load).x + c).xxxx).x becomes int(load) + c.
+		uint32_t value_id = resolve_image_write_value(ops[2]);
+
 		// The underlying image type in HLSL depends on the image format, unlike GLSL, where all images are "vec4",
 		// except that the underlying type changes how the data is interpreted.
-		auto value_expr = to_expression(ops[2]);
+		auto value_expr = to_expression(value_id);
 		if (var)
 		{
 			auto &type = get<SPIRType>(var->basetype);
 			auto narrowed_type = get<SPIRType>(type.image.type);
 			narrowed_type.vecsize = image_format_to_components(type.image.format);
-			value_expr = remap_swizzle(narrowed_type, expression_type(ops[2]).vecsize, value_expr);
+			value_expr = remap_swizzle(narrowed_type, expression_type(value_id).vecsize, value_expr);
 		}
 
 		statement(to_non_uniform_aware_expression(ops[0]), "[", to_expression(ops[1]), "] = ", value_expr, ";");
@@ -7472,6 +7490,17 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 					args.push_back(ops[arg]);
 			}
 		}
+		// Remember splats (all components identical): the store path can
+		// collapse splat-then-narrow chains to the splatted expression.
+		if (instruction.length >= 3)
+		{
+			bool same = true;
+			for (uint32_t arg = 3; arg < instruction.length; arg++)
+				if (ops[arg] != ops[2])
+					same = false;
+			if (same)
+				splat_constructs[ops[1]] = ops[2];
+		}
 		CompilerGLSL::emit_instruction(instruction);
 		break;
 	}
@@ -7877,7 +7906,7 @@ const char *CompilerHLSL::texdecl_zero_literal(SPIRType::BaseType basetype)
 	}
 }
 
-bool CompilerHLSL::composite_used_whole(uint32_t id, Op creator_op)
+bool CompilerHLSL::composite_used_whole(uint32_t id, Op creator_op, const SPIRType &creator_result_type)
 {
 	auto itr = narrow_fetch_whole_use.find(id);
 	if (itr != end(narrow_fetch_whole_use))
@@ -7900,6 +7929,13 @@ bool CompilerHLSL::composite_used_whole(uint32_t id, Op creator_op)
 				// at the result-id position; skip it (SSA guarantees no other
 				// instruction defines this id).
 				if (static_cast<Op>(instr.op) == creator_op && arg == 1)
+					continue;
+				// A same-width integer bitcast of the fetch result whose own
+				// consumers are only single-literal extracts is lane-wise as
+				// well; see through it.
+				if (static_cast<Op>(instr.op) == OpBitcast && arg == 2 &&
+				    is_sign_only_int_pair(get<SPIRType>(iops[0]), creator_result_type) &&
+				    bitcast_extract_only(iops[1]))
 					continue;
 				// A single-literal extract of the fetch result stays narrow.
 				if (static_cast<Op>(instr.op) == OpCompositeExtract && instr.length == 4 && arg == 2)
@@ -7925,8 +7961,17 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 
 	auto ops = stream(instruction);
 	auto itr = narrow_fetch_lanes.find(ops[2]);
+	uint32_t fetch_id = ops[2];
+	bool via_bitcast = false;
 	if (itr == end(narrow_fetch_lanes))
-		return false;
+	{
+		auto bit_itr = narrow_bitcast_lanes.find(ops[2]);
+		if (bit_itr == end(narrow_bitcast_lanes))
+			return false;
+		fetch_id = bit_itr->second;
+		itr = narrow_fetch_lanes.find(fetch_id);
+		via_bitcast = true;
+	}
 
 	uint32_t result_type = ops[0];
 	uint32_t id = ops[1];
@@ -7936,9 +7981,18 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 	string expr;
 	if (comp < itr->second)
 	{
-		expr = to_enclosed_expression(ops[2]);
+		expr = to_enclosed_expression(fetch_id);
 		if (itr->second > 1)
 			expr += join(".", index_to_swizzle(comp));
+		if (via_bitcast)
+		{
+			// Lane-wise same-width integer bitcast: render as a scalar cast
+			// of the fetched lane (the wide bitcast it replaced is never
+			// referenced and therefore not emitted).
+			SPIRType in_type = res_type;
+			in_type.basetype = narrow_fetch_basetypes[fetch_id];
+			expr = join(bitcast_glsl_op(res_type, in_type), "(", expr, ")");
+		}
 	}
 	else
 	{
@@ -7951,6 +8005,79 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 	bool forward = forced_temporaries.find(id) == end(forced_temporaries);
 	emit_op(result_type, id, expr, forward);
 	return true;
+}
+
+bool CompilerHLSL::is_sign_only_int_pair(const SPIRType &out_type, const SPIRType &in_type)
+{
+	if (out_type.width != in_type.width || out_type.vecsize != in_type.vecsize ||
+	    out_type.columns > 1 || in_type.columns > 1)
+		return false;
+	auto a = out_type.basetype;
+	auto b = in_type.basetype;
+	return (a == SPIRType::Int && b == SPIRType::UInt) || (a == SPIRType::UInt && b == SPIRType::Int) ||
+	       (a == SPIRType::Short && b == SPIRType::UShort) ||
+	       (a == SPIRType::UShort && b == SPIRType::Short) ||
+	       (a == SPIRType::Int64 && b == SPIRType::UInt64) ||
+	       (a == SPIRType::UInt64 && b == SPIRType::Int64);
+}
+
+bool CompilerHLSL::bitcast_extract_only(uint32_t bitcast_id)
+{
+	auto itr = bitcast_extract_only_cache.find(bitcast_id);
+	if (itr != end(bitcast_extract_only_cache))
+		return itr->second;
+
+	bool only_extracts = true;
+	for (auto blk_id : current_function->blocks)
+	{
+		auto &block = get<SPIRBlock>(blk_id);
+		for (auto &instr : block.ops)
+		{
+			if (!instr.length)
+				continue;
+			auto *iops = stream(instr);
+			for (uint32_t arg = 0; arg < instr.length; arg++)
+			{
+				if (iops[arg] != bitcast_id)
+					continue;
+				// The bitcast's own result-id slot is not a consumer.
+				if (static_cast<Op>(instr.op) == OpBitcast && arg == 1)
+					continue;
+				if (static_cast<Op>(instr.op) == OpCompositeExtract && instr.length == 4 && arg == 2)
+					continue;
+				only_extracts = false;
+				break;
+			}
+			if (!only_extracts)
+				break;
+		}
+		if (!only_extracts)
+			break;
+	}
+
+	bitcast_extract_only_cache[bitcast_id] = only_extracts;
+	return only_extracts;
+}
+
+uint32_t CompilerHLSL::resolve_image_write_value(uint32_t id) const
+{
+	for (uint32_t hop = 0; hop < 8; hop++)
+	{
+		auto bc = same_width_bitcasts.find(id);
+		if (bc != end(same_width_bitcasts))
+		{
+			id = bc->second;
+			continue;
+		}
+		auto sp = splat_constructs.find(id);
+		if (sp != end(splat_constructs))
+		{
+			id = sp->second;
+			continue;
+		}
+		break;
+	}
+	return id;
 }
 
 bool CompilerHLSL::try_flatten_vector_construct(uint32_t id, std::string &flat_args)

@@ -467,15 +467,27 @@ private:
 	// materialized as the declared narrow type under the result's own name and
 	// extractvalue lanes are rewritten here (lanes beyond the declared width
 	// become zero literals), so no auxiliary wide composite is emitted.
-	bool composite_used_whole(uint32_t id, Op creator_op);
+	bool composite_used_whole(uint32_t id, Op creator_op, const SPIRType &creator_result_type);
 	bool handle_narrow_fetch_extract(const Instruction &instruction);
 	static const char *texdecl_zero_literal(SPIRType::BaseType basetype);
+	// True when a same-width integer bitcast (Int/UInt, Short/UShort, Int64/UInt64
+	// pairs) commutes with extraction, i.e. only feeds single-literal extracts.
+	bool bitcast_extract_only(uint32_t bitcast_id);
+	static bool is_sign_only_int_pair(const SPIRType &out_type, const SPIRType &in_type);
+	// Collapse same-width integer bitcast / splat-composite chains feeding an
+	// image write down to the scalar they wrap.
+	uint32_t resolve_image_write_value(uint32_t id) const;
 	// Scalar-only vector constructs, remembered so texture coordinate
 	// arguments can be rendered flat (int3(x, y, 0) instead of
 	// int3(uint2(x, y), 0)).
 	bool try_flatten_vector_construct(uint32_t id, std::string &flat_args);
 	std::unordered_map<uint32_t, bool> narrow_fetch_whole_use;
 	std::unordered_map<uint32_t, unsigned> narrow_fetch_lanes;
+	std::unordered_map<uint32_t, SPIRType::BaseType> narrow_fetch_basetypes;
+	std::unordered_map<uint32_t, uint32_t> narrow_bitcast_lanes;
+	std::unordered_map<uint32_t, bool> bitcast_extract_only_cache;
+	std::unordered_map<uint32_t, uint32_t> splat_constructs;
+	std::unordered_map<uint32_t, uint32_t> same_width_bitcasts;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> vector_construct_args;
 
 	std::vector<TypeID> composite_selection_workaround_types;
