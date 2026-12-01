@@ -239,6 +239,10 @@ public:
 private:
 	std::string type_to_glsl(const SPIRType &type, uint32_t id = 0) override;
 	std::string image_type_hlsl(const SPIRType &type, uint32_t id);
+
+	// OpSampledImage results whose image operand carries a declared texel
+	// width marker; used to widen sample results back to the IR vector width.
+	std::unordered_map<uint32_t, uint32_t> sampled_image_to_image;
 	std::string image_type_hlsl_modern(const SPIRType &type, uint32_t id);
 	std::string image_type_hlsl_legacy(const SPIRType &type, uint32_t id);
 	uint32_t input_vertices_from_execution_mode(SPIREntryPoint &execution) const;
@@ -423,6 +427,10 @@ private:
 
 	// Returns true if the specified ID has a UserTypeGOOGLE decoration for StructuredBuffer or RWStructuredBuffer resources.
 	bool is_user_type_structured(uint32_t id) const override;
+
+	// The declared texel width of a texture carrying a dxil-spirv
+	// "hlsl.texdecl.<type>.<vecsize>" UserTypeGOOGLE marker, or 0 when absent.
+	unsigned get_declared_texture_vecsize(uint32_t image_id) const;
 
 	std::vector<TypeID> composite_selection_workaround_types;
 

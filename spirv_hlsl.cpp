@@ -255,6 +255,52 @@ string CompilerHLSL::image_type_hlsl_modern(const SPIRType &type, uint32_t id)
 
 	bool force_image_srv = hlsl_options.nonwritable_uav_texture_as_srv && has_decoration(id, DecorationNonWritable);
 
+	// dxil-spirv carries the declared HLSL element type out of band through a
+	// UserTypeGOOGLE marker ("hlsl.texdecl.<type>.<vecsize>[.ms<samples>]"),
+	// since OpTypeImage cannot express the vector width of a sampled image or
+	// the sample count of an MS texture.  Render the declaration like DXC
+	// does: Texture2D<float2>, Texture2DMS<float4, 4>.  The legacy
+	// "texture2dms.N" marker (sample count only) is still accepted.
+	string declared_type;
+	string sample_count_arg;
+	if (id)
+	{
+		const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
+		const char *decl_marker = "hlsl.texdecl.";
+		const char *ms_marker = "texture2dms.";
+		if (user_type.compare(0, strlen(decl_marker), decl_marker) == 0)
+		{
+			std::string body = user_type.substr(strlen(decl_marker));
+			size_t dot = body.find('.');
+			size_t ms_dot = body.find(".ms");
+			if (dot != std::string::npos)
+			{
+				std::string type_token = body.substr(0, dot);
+				unsigned vecsize = strtoul(body.c_str() + dot + 1, nullptr, 10);
+				// Accept only sane identifiers: letters, digits, underscore.
+				bool valid = vecsize >= 1 && vecsize <= 4 && !type_token.empty();
+				for (char c : type_token)
+					valid = valid && (isalnum(static_cast<unsigned char>(c)) || c == '_');
+				// HLSL has no "float1": a single-element template argument is
+				// rendered as the bare scalar type.
+				if (valid)
+					declared_type = vecsize == 1 ? type_token : join(type_token, vecsize);
+			}
+			if (ms_dot != std::string::npos)
+			{
+				unsigned count = strtoul(body.c_str() + ms_dot + 3, nullptr, 10);
+				if (count > 0)
+					sample_count_arg = join(", ", count);
+			}
+		}
+		else if (type.image.ms && user_type.compare(0, strlen(ms_marker), ms_marker) == 0)
+		{
+			unsigned count = strtoul(user_type.c_str() + strlen(ms_marker), nullptr, 10);
+			if (count > 0)
+				sample_count_arg = join(", ", count);
+		}
+	}
+
 	switch (type.image.dim)
 	{
 	case Dim1D:
@@ -278,7 +324,11 @@ string CompilerHLSL::image_type_hlsl_modern(const SPIRType &type, uint32_t id)
 		SPIRV_CROSS_THROW("Rectangle texture support is not yet implemented for HLSL."); // TODO
 	case DimBuffer:
 		if (type.image.sampled == 1)
+		{
+			if (!declared_type.empty())
+				return join("Buffer<", declared_type, ">");
 			return join("Buffer<", type_to_glsl(imagetype), components, ">");
+		}
 		else if (type.image.sampled == 2)
 		{
 			if (interlocked_resources.count(id))
@@ -288,6 +338,8 @@ string CompilerHLSL::image_type_hlsl_modern(const SPIRType &type, uint32_t id)
 			typed_load = !force_image_srv && type.image.sampled == 2;
 
 			const char *rw = force_image_srv ? "" : "RW";
+			if (!declared_type.empty())
+				return join(rw, "Buffer<", declared_type, ">");
 			return join(rw, "Buffer<",
 			            typed_load ? image_format_to_type(type.image.format, imagetype.basetype) :
 			                         join(type_to_glsl(imagetype), components),
@@ -312,23 +364,8 @@ string CompilerHLSL::image_type_hlsl_modern(const SPIRType &type, uint32_t id)
 	if (typed_load && interlocked_resources.count(id))
 		rw = "RasterizerOrdered";
 
-	// Multisampled textures carry their sample count out of band through a
-	// UserTypeGOOGLE marker ("texture2dms.N") since OpTypeImage cannot express
-	// it.  Render the explicit count like DXC does: Texture2DMS<float4, 4>.
-	string sample_count_arg;
-	if (type.image.ms && id)
-	{
-		const std::string &user_type = get_decoration_string(id, DecorationUserTypeGOOGLE);
-		const char *marker = "texture2dms.";
-		if (user_type.compare(0, strlen(marker), marker) == 0)
-		{
-			unsigned count = strtoul(user_type.c_str() + strlen(marker), nullptr, 10);
-			if (count > 0)
-				sample_count_arg = join(", ", count);
-		}
-	}
-
 	return join(rw, "Texture", dim, ms, arrayed, "<",
+	            !declared_type.empty() ? declared_type :
 	            typed_load ? image_format_to_type(type.image.format, imagetype.basetype) :
 	                         join(type_to_glsl(imagetype), components),
 	            sample_count_arg, ">");
@@ -3151,6 +3188,10 @@ void CompilerHLSL::emit_sampled_image_op(uint32_t result_type, uint32_t result_i
 		VariableID combined_id;
 		// Make sure to suppress usage tracking. It is illegal to create temporaries of opaque types.
 		emit_op(result_type, result_id, to_combined_image_sampler(image_id, samp_id, combined_id), true, true);
+		// Remember the image operand so the widen-declared-texture logic in
+		// emit_texture_op can resolve OpSampledImage results back to the image
+		// variable carrying the declaration marker.
+		sampled_image_to_image[result_id] = image_id;
 	}
 }
 
@@ -4489,6 +4530,55 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 	}
 	else
 	{
+		// The SPIR-V IR materializes sample/fetch results as a vec4 of the
+		// component type, while the declared HLSL texture (e.g.
+		// Texture2D<float2>) returns the declared narrow type.  The unused
+		// lanes are undefined in the IR, so widening the call back to the
+		// IR's vector width is a sound materialization and keeps the
+		// decompiled HLSL well-typed.  Gather already returns a vec4.
+		uint32_t image_id = combined_image ? combined_image->image : img;
+		auto sampled_itr = sampled_image_to_image.find(img);
+		if (sampled_itr != end(sampled_image_to_image))
+			image_id = sampled_itr->second;
+		// The image operand is typically an OpLoad result; resolve it (and
+		// synthesized combined image/sampler variables) back to the image
+		// variable carrying the declaration marker.
+		auto *backing = maybe_get_backing_variable(image_id);
+		if (backing)
+		{
+			image_id = backing->self;
+			for (auto &cis : combined_image_samplers)
+			{
+				if (cis.combined_id == backing->self)
+				{
+					image_id = cis.image_id;
+					break;
+				}
+			}
+		}
+		unsigned declared_vecsize = get_declared_texture_vecsize(image_id);
+		auto &res_type = get<SPIRType>(result_type);
+		if (declared_vecsize > 0 && declared_vecsize < res_type.vecsize && !gather)
+		{
+			// HLSL has no vector constructor from a differently sized vector
+			// (float4(float2) is invalid), so materialize the declared-width
+			// call first and rebuild the IR's vec4 result per component.  The
+			// extra lanes are undefined in the IR; zeros are sound values.
+			auto narrow_type = res_type;
+			narrow_type.vecsize = declared_vecsize;
+			string aux = join("_", id, "_decl");
+			statement(type_to_glsl(narrow_type), " ", aux, " = ", expr, ";");
+			static const char *component_names[] = { ".x", ".y", ".z", ".w" };
+			string wide = type_to_glsl(res_type) + "(";
+			for (uint32_t comp = 0; comp < res_type.vecsize; comp++)
+			{
+				wide += comp ? ", " : "";
+				wide += comp < declared_vecsize ? aux + component_names[comp] :
+				                                  res_type.basetype == SPIRType::Float ? "0.0" : "0";
+			}
+			wide += ")";
+			expr = wide;
+		}
 		emit_op(result_type, id, expr, forward, false);
 	}
 
@@ -7641,6 +7731,20 @@ void CompilerHLSL::set_hlsl_force_storage_buffer_as_uav(uint32_t desc_set, uint3
 {
 	SetBindingPair pair = { desc_set, binding };
 	force_uav_buffer_bindings.insert(pair);
+}
+
+unsigned CompilerHLSL::get_declared_texture_vecsize(uint32_t image_id) const
+{
+	const std::string &user_type = get_decoration_string(image_id, DecorationUserTypeGOOGLE);
+	const char *marker = "hlsl.texdecl.";
+	if (user_type.compare(0, strlen(marker), marker) != 0)
+		return 0;
+	std::string body = user_type.substr(strlen(marker));
+	size_t dot = body.find('.');
+	if (dot == std::string::npos)
+		return 0;
+	unsigned vecsize = strtoul(body.c_str() + dot + 1, nullptr, 10);
+	return (vecsize >= 1 && vecsize <= 4) ? vecsize : 0;
 }
 
 bool CompilerHLSL::is_user_type_structured(uint32_t id) const
