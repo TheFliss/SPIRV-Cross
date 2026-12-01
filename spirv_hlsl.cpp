@@ -4232,6 +4232,25 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 	string expr;
 	string texop;
 
+	// A texture read without operands/offsets at LOD 0 is rendered with the
+	// [] indexer (Tex[coord]), which is equivalent to Tex.Load(intN(coord, 0)).
+	bool tex_indexer = false;
+	if (op == OpImageFetch && hlsl_options.shader_model >= 40 && !gather && !dref && !proj &&
+	    !bias && !grad_x && !grad_y && !coffset && !offset && !coffsets && !sample &&
+	    (imgtype.image.dim == Dim1D || imgtype.image.dim == Dim2D || imgtype.image.dim == Dim3D ||
+	     imgtype.image.dim == DimBuffer) &&
+	    !imgtype.image.ms && !imgtype.image.arrayed)
+	{
+		if (lod == 0)
+			tex_indexer = true;
+		else
+		{
+			auto *lod_const = maybe_get<SPIRConstant>(lod);
+			if (lod_const && !lod_const->specialization && lod_const->scalar() == 0)
+				tex_indexer = true;
+		}
+	}
+
 	if (minlod != 0)
 		SPIRV_CROSS_THROW("MinLod texture operand not supported in HLSL.");
 
@@ -4242,7 +4261,8 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 			SPIRV_CROSS_THROW("texelFetch is not supported in HLSL shader model 2/3.");
 		}
 		texop += img_expr;
-		texop += ".Load";
+		if (!tex_indexer)
+			texop += ".Load";
 	}
 	else if (op == OpImageQueryLod)
 	{
@@ -4356,7 +4376,7 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 	}
 
 	expr += texop;
-	expr += "(";
+	expr += tex_indexer ? "[" : "(";
 	if (hlsl_options.shader_model < 40)
 	{
 		if (combined_image)
@@ -4453,9 +4473,19 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 
 	if (op == OpImageFetch)
 	{
-		if (imgtype.image.dim != DimBuffer && !imgtype.image.ms)
-			coord_expr =
-			    join("int", coord_components + 1, "(", coord_expr, ", ", lod ? to_expression(lod) : string("0"), ")");
+		if (!tex_indexer && imgtype.image.dim != DimBuffer && !imgtype.image.ms)
+		{
+			// Flatten scalar-only coordinate constructs (int3(x, y, 0) instead
+			// of int3(uint2(x, y), 0)).
+			string flat;
+			if (coord_components == expression_type(coord).vecsize &&
+			    try_flatten_vector_construct(coord, flat))
+				coord_expr = join("int", coord_components + 1, "(", flat, ", ",
+				                  lod ? to_expression(lod) : string("0"), ")");
+			else
+				coord_expr = join("int", coord_components + 1, "(", coord_expr, ", ",
+				                  lod ? to_expression(lod) : string("0"), ")");
+		}
 	}
 	else
 		expr += ", ";
@@ -4515,7 +4545,7 @@ void CompilerHLSL::emit_texture_op(const Instruction &i, bool sparse)
 		expr += to_expression(sample);
 	}
 
-	expr += ")";
+	expr += tex_indexer ? "]" : ")";
 
 	if (dref && hlsl_options.shader_model < 40)
 		expr += ".x";
@@ -7416,6 +7446,36 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpCompositeConstruct:
+	{
+		// Remember scalar-only vector constructs so texture coordinate
+		// arguments can be rendered flat (int3(x, y, 0) instead of
+		// int3(uint2(x, y), 0)).  In this codebase scalars and vectors carry
+		// columns == 1; only matrices have columns > 1.
+		auto &ctype = get<SPIRType>(ops[0]);
+		if (ctype.vecsize >= 2 && ctype.vecsize <= 4 && ctype.columns <= 1 &&
+		    ctype.op == OpTypeVector && instruction.length == 2u + ctype.vecsize)
+		{
+			bool scalar_only = true;
+			for (uint32_t arg = 2; arg < instruction.length; arg++)
+			{
+				auto &at = expression_type(ops[arg]);
+				if (at.vecsize != 1 || at.columns > 1 || !at.array.empty() ||
+				    at.basetype == SPIRType::Struct)
+					scalar_only = false;
+			}
+			if (scalar_only)
+			{
+				auto &args = vector_construct_args[ops[1]];
+				args.clear();
+				for (uint32_t arg = 2; arg < instruction.length; arg++)
+					args.push_back(ops[arg]);
+			}
+		}
+		CompilerGLSL::emit_instruction(instruction);
+		break;
+	}
+
 	default:
 		CompilerGLSL::emit_instruction(instruction);
 		break;
@@ -7891,6 +7951,21 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 	bool forward = forced_temporaries.find(id) == end(forced_temporaries);
 	emit_op(result_type, id, expr, forward);
 	return true;
+}
+
+bool CompilerHLSL::try_flatten_vector_construct(uint32_t id, std::string &flat_args)
+{
+	auto itr = vector_construct_args.find(id);
+	if (itr == end(vector_construct_args))
+		return false;
+	flat_args.clear();
+	for (auto arg : itr->second)
+	{
+		if (!flat_args.empty())
+			flat_args += ", ";
+		flat_args += to_expression(arg);
+	}
+	return !flat_args.empty();
 }
 
 bool CompilerHLSL::is_user_type_structured(uint32_t id) const

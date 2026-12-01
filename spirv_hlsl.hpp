@@ -470,8 +470,13 @@ private:
 	bool composite_used_whole(uint32_t id, Op creator_op);
 	bool handle_narrow_fetch_extract(const Instruction &instruction);
 	static const char *texdecl_zero_literal(SPIRType::BaseType basetype);
+	// Scalar-only vector constructs, remembered so texture coordinate
+	// arguments can be rendered flat (int3(x, y, 0) instead of
+	// int3(uint2(x, y), 0)).
+	bool try_flatten_vector_construct(uint32_t id, std::string &flat_args);
 	std::unordered_map<uint32_t, bool> narrow_fetch_whole_use;
 	std::unordered_map<uint32_t, unsigned> narrow_fetch_lanes;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> vector_construct_args;
 
 	std::vector<TypeID> composite_selection_workaround_types;
 
