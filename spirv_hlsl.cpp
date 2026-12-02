@@ -6991,6 +6991,58 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpConvertSToF:
+	case OpConvertUToF:
+	{
+		bool expect_signed = static_cast<Op>(instruction.op) == OpConvertSToF;
+		std::string expr;
+		if (try_float_convert_see_through(ops[2], expect_signed, expr))
+		{
+			auto func = type_to_glsl_constructor(get<SPIRType>(ops[0]));
+			uint32_t src = ops[2];
+			auto e = bitcast_extract_base.find(src);
+			if (e != end(bitcast_extract_base))
+			{
+				uint32_t base = e->second;
+				src = narrow_bitcast_lanes.count(base) ? narrow_bitcast_lanes[base] : same_width_bitcasts[base];
+			}
+			else if (same_width_bitcasts.count(src))
+				src = same_width_bitcasts[src];
+			emit_op(ops[0], ops[1], join(func, "(", expr, ")"), should_forward(src));
+			inherit_expression_dependencies(ops[1], ops[2]);
+		}
+		else
+			CompilerGLSL::emit_instruction(instruction);
+		break;
+	}
+
+	case OpFAdd:
+	case OpIAdd:
+		emit_assoc_binary_op(instruction, "+", 1u);
+		break;
+
+	case OpFSub:
+	case OpISub:
+		emit_assoc_binary_op(instruction, "-", 1u);
+		break;
+
+	case OpFMul:
+	case OpIMul:
+		emit_assoc_binary_op(instruction, "*", 2u);
+		break;
+
+	case OpFDiv:
+	case OpSDiv:
+	case OpUDiv:
+		emit_assoc_binary_op(instruction, "/", 3u);
+		break;
+
+	case OpSRem:
+	case OpUMod:
+	case OpSMod:
+		emit_assoc_binary_op(instruction, "%", 3u);
+		break;
+
 	case OpImageWrite:
 	{
 		auto *var = maybe_get_backing_variable(ops[0]);
@@ -7956,10 +8008,55 @@ bool CompilerHLSL::composite_used_whole(uint32_t id, Op creator_op, const SPIRTy
 
 bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 {
-	if (static_cast<Op>(instruction.op) != OpCompositeExtract || instruction.length != 4)
+	if (static_cast<Op>(instruction.op) != OpCompositeExtract ||
+	    (instruction.length != 4 && instruction.length != 5))
 		return false;
 
 	auto ops = stream(instruction);
+	// Remember extracts of registered same-width bitcasts so float conversions
+	// can see through the sign reinterpret (try_float_convert_see_through).
+	if (narrow_bitcast_lanes.count(ops[2]) || same_width_bitcasts.count(ops[2]))
+	{
+		bitcast_extract_base[ops[1]] = ops[2];
+		bitcast_extract_comp[ops[1]] = ops[3];
+	}
+	uint32_t result_type = ops[0];
+	uint32_t id = ops[1];
+	uint32_t comp = ops[3];
+	auto &res_type = get<SPIRType>(result_type);
+
+	// Extracts of same-width integer bitcasts whose source is a full-width
+	// read/fetch: lane-wise sound, so render as scalar casts of the source
+	// lanes instead of materializing the wide bitcast. Reads carry a clamped
+	// remap-up swizzle (.xyyy), which the lane helper resolves.
+	if (!narrow_fetch_lanes.count(ops[2]) && !narrow_bitcast_lanes.count(ops[2]) &&
+	    same_width_bitcasts.count(ops[2]))
+	{
+		uint32_t src = same_width_bitcasts[ops[2]];
+		auto &src_type = expression_type(src);
+		uint32_t ncomps = instruction.length - 3;
+		bool ok = src_type.columns <= 1;
+		for (uint32_t i = 0; i < ncomps && ok; i++)
+			if (ops[3 + i] >= src_type.vecsize)
+				ok = false;
+		if (ok)
+		{
+			string expr;
+			if (ncomps == 1)
+				expr = bitcast_source_lane(src, comp, res_type);
+			else
+				expr = join(type_to_glsl(res_type), "(", bitcast_source_lane(src, comp, res_type), ", ",
+				            bitcast_source_lane(src, ops[4], res_type), ")");
+			bool forward = forced_temporaries.find(id) == end(forced_temporaries);
+			emit_op(result_type, id, expr, forward);
+			return true;
+		}
+		return false;
+	}
+
+	if (instruction.length != 4)
+		return false;
+
 	auto itr = narrow_fetch_lanes.find(ops[2]);
 	uint32_t fetch_id = ops[2];
 	bool via_bitcast = false;
@@ -7972,11 +8069,6 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 		itr = narrow_fetch_lanes.find(fetch_id);
 		via_bitcast = true;
 	}
-
-	uint32_t result_type = ops[0];
-	uint32_t id = ops[1];
-	uint32_t comp = ops[3];
-	auto &res_type = get<SPIRType>(result_type);
 
 	string expr;
 	if (comp < itr->second)
@@ -8005,6 +8097,38 @@ bool CompilerHLSL::handle_narrow_fetch_extract(const Instruction &instruction)
 	bool forward = forced_temporaries.find(id) == end(forced_temporaries);
 	emit_op(result_type, id, expr, forward);
 	return true;
+}
+
+std::string CompilerHLSL::bitcast_source_lane(uint32_t src, uint32_t comp, const SPIRType &res_type)
+{
+	auto &src_type = expression_type(src);
+	string e = to_expression(src);
+	bool stripped = false;
+	size_t dot = e.find_last_of('.');
+	if (dot != string::npos)
+	{
+		string suffix = e.substr(dot + 1);
+		bool pure = !suffix.empty() && suffix.size() <= 4;
+		for (auto c : suffix)
+			if (c < 'x' || c > 'w')
+				pure = false;
+		if (pure)
+		{
+			// The read was remapped up with a clamped swizzle; index into it.
+			char lane = comp < suffix.size() ? suffix[comp] : suffix.back();
+			e = e.substr(0, dot + 1);
+			e += lane;
+			stripped = true;
+		}
+	}
+	if (!stripped)
+	{
+		e = to_enclosed_expression(src);
+		e += join(".", index_to_swizzle(comp));
+	}
+	SPIRType in_type = res_type;
+	in_type.basetype = src_type.basetype;
+	return join(bitcast_glsl_op(res_type, in_type), "(", e, ")");
 }
 
 bool CompilerHLSL::is_sign_only_int_pair(const SPIRType &out_type, const SPIRType &in_type)
@@ -8057,6 +8181,111 @@ bool CompilerHLSL::bitcast_extract_only(uint32_t bitcast_id)
 
 	bitcast_extract_only_cache[bitcast_id] = only_extracts;
 	return only_extracts;
+}
+
+bool CompilerHLSL::try_float_convert_see_through(uint32_t operand_id, bool expect_signed, std::string &out_expr)
+{
+	uint32_t base = 0, comp = 0;
+	bool has_comp = false;
+	auto e = bitcast_extract_base.find(operand_id);
+	if (e != end(bitcast_extract_base))
+	{
+		base = e->second;
+		comp = bitcast_extract_comp[operand_id];
+		has_comp = true;
+	}
+	else
+	{
+		auto b = same_width_bitcasts.find(operand_id);
+		if (b == end(same_width_bitcasts))
+			return false;
+		base = b->second;
+	}
+
+	uint32_t src;
+	if (narrow_bitcast_lanes.count(base))
+		src = narrow_bitcast_lanes[base];
+	else if (same_width_bitcasts.count(base))
+		src = same_width_bitcasts[base];
+	else
+		return false;
+
+	auto &src_type = expression_type(src);
+	auto &ext_type = expression_type(operand_id);
+	if (src_type.width != ext_type.width || src_type.vecsize > 4)
+		return false;
+	bool src_signed = src_type.basetype == SPIRType::Int || src_type.basetype == SPIRType::Int64 ||
+	                  src_type.basetype == SPIRType::Short;
+	bool src_unsigned = src_type.basetype == SPIRType::UInt || src_type.basetype == SPIRType::UInt64 ||
+	                    src_type.basetype == SPIRType::UShort;
+	bool ext_signed = ext_type.basetype == SPIRType::Int || ext_type.basetype == SPIRType::Int64 ||
+	                  ext_type.basetype == SPIRType::Short;
+	bool ext_unsigned = ext_type.basetype == SPIRType::UInt || ext_type.basetype == SPIRType::UInt64 ||
+	                    ext_type.basetype == SPIRType::UShort;
+
+	// SToF over a uint bitcast of a signed source reads the original signed
+	// bits: the reinterpret and the conversion's signedness expectation cancel.
+	// Symmetrically for UToF over an int bitcast of an unsigned source.
+	if (!((expect_signed && src_signed && ext_unsigned) || (!expect_signed && src_unsigned && ext_signed)))
+		return false;
+	if (has_comp && comp >= src_type.vecsize)
+		return false;
+
+	out_expr = to_unpacked_expression(src);
+	if (has_comp && src_type.vecsize > 1)
+		out_expr += join(".", index_to_swizzle(comp));
+	return true;
+}
+
+void CompilerHLSL::emit_assoc_binary_op(const Instruction &instruction, const char *op, uint8_t family)
+{
+	auto ops = stream(instruction);
+	uint32_t result_type = ops[0], id = ops[1];
+
+	// Keep the GLSL fallback paths for narrow integer types, where implicit
+	// integer promotion rules may require casts this helper does not emit.
+	auto &res_type = get<SPIRType>(result_type);
+	bool integer = res_type.basetype != SPIRType::Float && res_type.basetype != SPIRType::Double &&
+	               res_type.basetype != SPIRType::Half;
+	if (integer && res_type.width != 32 && res_type.width != 64)
+	{
+		CompilerGLSL::emit_instruction(instruction);
+		return;
+	}
+
+	// Mirrors CompilerGLSL::emit_binary_op, with precedence-aware enclosure.
+	bool force_temporary_precise = backend.support_precise_qualifier &&
+	                               has_legacy_nocontract(result_type, id) &&
+	                               type_is_floating_point(res_type);
+	bool forward = should_forward(ops[2]) && should_forward(ops[3]) && !force_temporary_precise;
+	auto lhs = assoc_binary_operand(ops[2], false, family);
+	auto rhs = assoc_binary_operand(ops[3], true, family);
+	emit_op(result_type, id, join(lhs, " ", op, " ", rhs), forward);
+	inherit_expression_dependencies(id, ops[2]);
+	inherit_expression_dependencies(id, ops[3]);
+
+	uint8_t fam = family == 1u ? 1u : (op[0] == '*' ? 2u : 3u);
+	binary_op_family[id] = fam;
+}
+
+std::string CompilerHLSL::assoc_binary_operand(uint32_t id, bool rhs, uint8_t family)
+{
+	auto itr = binary_op_family.find(id);
+	if (itr != end(binary_op_family))
+	{
+		uint8_t child = itr->second;
+		// Same-precedence chains: the left operand of an associative family
+		// never needs parentheses; on the right, additive chains and plain
+		// products stay exact, divisions and remainders do not:
+		// a - (b - c) != a - b - c, a / (b * c) != a / b * c.
+		if (child == family && (family == 1u || !rhs))
+			return to_expression(id);
+		if (family == 1u && child == 1u && rhs)
+			return to_expression(id);
+		if (family == 2u && child == 2u && rhs)
+			return to_expression(id);
+	}
+	return to_enclosed_expression(id);
 }
 
 uint32_t CompilerHLSL::resolve_image_write_value(uint32_t id) const

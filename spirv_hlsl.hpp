@@ -477,6 +477,17 @@ private:
 	// Collapse same-width integer bitcast / splat-composite chains feeding an
 	// image write down to the scalar they wrap.
 	uint32_t resolve_image_write_value(uint32_t id) const;
+	// Render float/int conversions through same-width integer bitcasts whose
+	// sign round trip nets out (e.g. SToF over a uint bitcast of an int fetch
+	// is a plain float conversion of the source lane).
+	bool try_float_convert_see_through(uint32_t operand_id, bool expect_signed, std::string &out_expr);
+	// Render lane `comp` of the source of a same-width integer bitcast as a
+	// scalar cast, taking clamped remap-up swizzles (.xyyy) into account.
+	std::string bitcast_source_lane(uint32_t src, uint32_t comp, const SPIRType &res_type);
+	// Associative-family binary emission: drops redundant parentheses on
+	// same-precedence chains, e.g. ((a + b) + c) renders as a + b + c.
+	void emit_assoc_binary_op(const Instruction &instruction, const char *op, uint8_t family);
+	std::string assoc_binary_operand(uint32_t id, bool rhs, uint8_t family);
 	// Scalar-only vector constructs, remembered so texture coordinate
 	// arguments can be rendered flat (int3(x, y, 0) instead of
 	// int3(uint2(x, y), 0)).
@@ -488,6 +499,12 @@ private:
 	std::unordered_map<uint32_t, bool> bitcast_extract_only_cache;
 	std::unordered_map<uint32_t, uint32_t> splat_constructs;
 	std::unordered_map<uint32_t, uint32_t> same_width_bitcasts;
+	std::unordered_map<uint32_t, uint32_t> bitcast_extract_base;
+	std::unordered_map<uint32_t, uint32_t> bitcast_extract_comp;
+	// Binary op associativity families: 1 = additive (+ -), 2 = multiplicative
+	// with * (right-associable), 3 = multiplicative with / or % (never
+	// right-associable). Recorded per emitted result id.
+	std::unordered_map<uint32_t, uint8_t> binary_op_family;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> vector_construct_args;
 
 	std::vector<TypeID> composite_selection_workaround_types;
