@@ -487,7 +487,7 @@ private:
 	// Associative-family binary emission: drops redundant parentheses on
 	// same-precedence chains, e.g. ((a + b) + c) renders as a + b + c.
 	void emit_assoc_binary_op(const Instruction &instruction, const char *op, uint8_t family);
-	std::string assoc_binary_operand(uint32_t id, bool rhs, uint8_t family);
+	std::string assoc_binary_operand(uint32_t id, bool rhs, uint8_t family, char parent_op);
 	// Scalar-only vector constructs, remembered so texture coordinate
 	// arguments can be rendered flat (int3(x, y, 0) instead of
 	// int3(uint2(x, y), 0)).
@@ -505,6 +505,9 @@ private:
 	// with * (right-associable), 3 = multiplicative with / or % (never
 	// right-associable). Recorded per emitted result id.
 	std::unordered_map<uint32_t, uint8_t> binary_op_family;
+	// The operator character of each emitted binary op, for exact
+	// reassociation checks on the right operand.
+	std::unordered_map<uint32_t, char> binary_op_chars;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> vector_construct_args;
 
 	std::vector<TypeID> composite_selection_workaround_types;

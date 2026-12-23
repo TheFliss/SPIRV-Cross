@@ -8258,32 +8258,48 @@ void CompilerHLSL::emit_assoc_binary_op(const Instruction &instruction, const ch
 	                               has_legacy_nocontract(result_type, id) &&
 	                               type_is_floating_point(res_type);
 	bool forward = should_forward(ops[2]) && should_forward(ops[3]) && !force_temporary_precise;
-	auto lhs = assoc_binary_operand(ops[2], false, family);
-	auto rhs = assoc_binary_operand(ops[3], true, family);
+	auto lhs = assoc_binary_operand(ops[2], false, family, 0);
+	auto rhs = assoc_binary_operand(ops[3], true, family, op[0]);
 	emit_op(result_type, id, join(lhs, " ", op, " ", rhs), forward);
 	inherit_expression_dependencies(id, ops[2]);
 	inherit_expression_dependencies(id, ops[3]);
 
 	uint8_t fam = family == 1u ? 1u : (op[0] == '*' ? 2u : 3u);
 	binary_op_family[id] = fam;
+	binary_op_chars[id] = op[0];
 }
 
-std::string CompilerHLSL::assoc_binary_operand(uint32_t id, bool rhs, uint8_t family)
+std::string CompilerHLSL::assoc_binary_operand(uint32_t id, bool rhs, uint8_t family, char parent_op)
 {
 	auto itr = binary_op_family.find(id);
 	if (itr != end(binary_op_family))
 	{
 		uint8_t child = itr->second;
 		// Same-precedence chains: the left operand of an associative family
-		// never needs parentheses; on the right, additive chains and plain
-		// products stay exact, divisions and remainders do not:
-		// a - (b - c) != a - b - c, a / (b * c) != a / b * c.
-		if (child == family && (family == 1u || !rhs))
+		// never needs parentheses (left-associativity).  On the right, only
+		// provably exact reassociations drop them; everything else encloses:
+		// a - (b - c) != a - b - c, X / (b * c) != X / b * c,
+		// X * (b / c) != X * b / c.
+		if (child == family && !rhs)
 			return to_expression(id);
-		if (family == 1u && child == 1u && rhs)
-			return to_expression(id);
-		if (family == 2u && child == 2u && rhs)
-			return to_expression(id);
+		if (rhs && child == family)
+		{
+			char child_op = 0;
+			auto citr = binary_op_chars.find(id);
+			if (citr != end(binary_op_chars))
+				child_op = citr->second;
+			// X + (b + c) and X + (b - c) are exact: either printed form
+			// flattens to X + b ... and keeps the value.  A '-' parent can
+			// never inline a same-family right operand: X - (b + c) equals
+			// X - b - c and X - (b - c) equals X - b + c, so dropping the
+			// parentheses flips the signs of every term after b.  Only the
+			// '+' parent may inline.
+			if (family == 1u && parent_op == '+')
+				return to_expression(id);
+			// X * (b * c) is exact; X * (b / c) is not.
+			if (family == 2u && parent_op == '*' && child_op == '*')
+				return to_expression(id);
+		}
 	}
 	return to_enclosed_expression(id);
 }
