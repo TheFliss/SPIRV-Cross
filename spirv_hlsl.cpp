@@ -7947,11 +7947,14 @@ string CompilerHLSL::compile()
 	backend.long_long_literal_suffix = true;
 	backend.uint32_t_literal_suffix = true;
 	backend.int16_t_literal_suffix = "";
-	backend.uint16_t_literal_suffix = "u";
+	// HLSL has no 16-bit literal suffix; a bare "u" literal is 32-bit and
+	// triggers -Wconversion on every 16-bit constant.  Value-cast instead.
+	backend.uint16_t_literal_suffix = "";
 	backend.basic_int_type = "int";
 	backend.basic_uint_type = "uint";
 	backend.demote_literal = "discard";
 	backend.boolean_mix_function = "";
+	backend.float_mix_function = "lerp";
 	backend.swizzle_is_function = false;
 	backend.shared_is_implied = true;
 	backend.unsized_array_supported = true;

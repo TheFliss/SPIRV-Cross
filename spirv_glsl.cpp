@@ -8389,7 +8389,7 @@ void CompilerGLSL::emit_mix_op(uint32_t result_type, uint32_t id, uint32_t left,
 	else if (lerptype.basetype == SPIRType::Boolean)
 		emit_trinary_func_op(result_type, id, left, right, lerp, backend.boolean_mix_function);
 	else
-		emit_trinary_func_op(result_type, id, left, right, lerp, "mix");
+		emit_trinary_func_op(result_type, id, left, right, lerp, backend.float_mix_function);
 }
 
 string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID samp_id, VariableID &out_combined_id)
@@ -18723,7 +18723,14 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 
 			// Loop variables should never be declared early, they are explicitly emitted in a loop.
 			if (var.initializer && !var.loop_variable)
+			{
 				statement(variable_decl_function_local(var), ";");
+				// A phi copy for a top-scope variable must live in the
+				// same scope: declaring it at the first flush site would
+				// strand it inside one predecessor's branch while the
+				// copy assignment is emitted in another block.
+				emit_variable_temporary_copies(var);
+			}
 			else
 			{
 				// Don't declare variable until first use to declutter the GLSL output quite a lot.
@@ -18852,6 +18859,15 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 				else
 					rhs = to_pointer_expression(phi.local_variable);
 
+				if (getenv("RV_PHI_PROBE"))
+				{
+					auto &vt = get<SPIRType>(var.basetype);
+					auto &lt = expression_type(phi.local_variable);
+					if (vt.vecsize != lt.vecsize || vt.basetype != lt.basetype)
+						fprintf(stderr, "PHI-PROBE: var %u (vec%d base%d) <- local %u (vec%d base%d) block %u<- %u\n",
+						        phi.function_variable, vt.vecsize, int(vt.basetype), phi.local_variable,
+						        lt.vecsize, int(lt.basetype), to, from);
+				}
 				if (!optimize_read_modify_write(get<SPIRType>(var.basetype), lhs, rhs, phi.function_variable))
 					statement(lhs, " = ", rhs, ";");
 			}

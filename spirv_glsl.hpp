@@ -652,6 +652,10 @@ protected:
 		const char *uint16_t_literal_suffix = "us";
 		const char *nonuniform_qualifier = "nonuniformEXT";
 		const char *boolean_mix_function = "mix";
+		// Name of the float mix/lerp builtin for the target language.  HLSL
+		// spells it lerp; synthesized vector selects with a scalar constant
+		// condition render through the same path and must emit a valid call.
+		const char *float_mix_function = "mix";
 		const char *printf_function = "debugPrintfEXT";
 		const char *cooperative_matrix_element_access = "";
 		std::string constant_null_initializer = "";
