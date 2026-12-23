@@ -1787,6 +1787,81 @@ SPIRType::BaseType CompilerHLSL::get_builtin_basetype(BuiltIn builtin, SPIRType:
 	}
 }
 
+bool CompilerHLSL::storage_buffer_variable_referenced(uint32_t id) const
+{
+
+	// Scan the original SPIR-V word stream.  dxil-spirv can leave dead access
+	// chains behind whose results nothing consumes (the structured-view
+	// rewrite rerouted the accesses to a sibling view), so an OpAccessChain
+	// alone does not prove a variable is used: its result must be consumed by
+	// a real instruction.  Names and decorations do not count.
+	const auto &spirv = ir.spirv;
+	if (spirv.size() < 5)
+		return false;
+
+	// First pass: collect the access chains targeting the variable, along
+	// with their result ids and instruction offsets.
+	Vector<uint32_t> chain_results;
+	Vector<size_t> chain_offsets;
+	{
+		size_t offset = 5;
+		while (offset < spirv.size())
+		{
+			uint32_t word = spirv[offset];
+			uint32_t count = word >> 16;
+			uint32_t op = word & 0xffff;
+			if (count == 0)
+			{
+				// The fork appends the revectorization stream to ir.spirv after
+				// the parsed file; a zero count marks that boundary.  Stop the
+				// scan there and judge on the words gathered so far.
+				break;
+			}
+			if ((op == OpAccessChain || op == OpInBoundsAccessChain) && count > 3 &&
+			    spirv[offset + 3] == id)
+			{
+				chain_results.push_back(spirv[offset + 2]);
+				chain_offsets.push_back(offset);
+			}
+			offset += count;
+		}
+	}
+	if (chain_results.empty())
+		return false;
+
+	// Second pass: a real consumer names a chain result outside the chain
+	// instruction itself and outside names/decorations/entry points.
+	static const uint32_t meta_ops[] = { OpName, OpMemberName, OpDecorate, OpMemberDecorate, OpEntryPoint };
+	size_t offset = 5;
+	while (offset < spirv.size())
+	{
+		uint32_t word = spirv[offset];
+		uint32_t count = word >> 16;
+		uint32_t op = word & 0xffff;
+		if (count == 0)
+			break; // appended-stream boundary
+		bool meta_op = false;
+		for (auto m : meta_ops)
+			if (op == m)
+				meta_op = true;
+		if (!meta_op)
+		{
+			for (uint32_t i = 0; i + 1 < count; i++)
+			{
+				for (size_t c = 0; c < chain_results.size(); c++)
+				{
+					if (spirv[offset + 1 + i] == chain_results[c] && offset != chain_offsets[c])
+					{
+						return true;
+					}
+				}
+			}
+		}
+		offset += count;
+	}
+	return false;
+}
+
 bool CompilerHLSL::byte_buffer_merge_key(const SPIRVariable &var, const SPIRType &type, bool is_readonly,
                                          bool is_interlocked,
                                          std::tuple<uint32_t, uint32_t, bool, bool, std::string> &out_key)
@@ -1799,10 +1874,22 @@ bool CompilerHLSL::byte_buffer_merge_key(const SPIRVariable &var, const SPIRType
 
 void CompilerHLSL::emit_resources()
 {
-	// Rebuild the byte-view merge table from the IR every pass: emission runs
+		// Rebuild the byte-view merge table from the IR every pass: emission runs
 	// per recompile iteration and the canonical selection must not depend on
 	// pass order (lowest variable id wins deterministically).
+	//
+	// dxil-spirv renders multi-width typed buffers as several byte-addressable
+	// alias views (plus the structured view) on one (set, binding).  HLSL has
+	// no resource aliases and D3D rejects overlapping declarations, so views
+	// the original SPIR-V never references are dropped outright when a sibling
+	// view shares the binding; the remaining byte views merge onto the lowest
+	// id.  The scan runs over the original word stream: the revectorize
+	// rewrites leave orphan chains behind in the parsed blocks, so block-level
+	// graphs cannot answer whether the file actually references a variable.
 	hlsl_merged_byte_buffers.clear();
+	using ByteViewKey = std::tuple<uint32_t, uint32_t, bool, bool, std::string>;
+	std::map<ByteViewKey, SmallVector<uint32_t>> byte_views;
+	std::map<ByteViewKey, uint32_t> typed_view_count;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
 		if (var.storage != StorageClassStorageBuffer && var.storage != StorageClassUniform)
 			return;
@@ -1812,18 +1899,42 @@ void CompilerHLSL::emit_resources()
 		Bitset flags = ir.get_buffer_block_flags(var);
 		bool is_readonly = flags.get(DecorationNonWritable) && !is_hlsl_force_storage_buffer_as_uav(var.self);
 		bool is_interlocked = interlocked_resources.count(var.self) > 0;
+		ByteViewKey key;
+		byte_buffer_merge_key(var, type, is_readonly, is_interlocked, key);
 		bool is_byte_view = !is_user_type_structured(var.self) &&
 		                    !is_user_type_append(var.self) && !is_user_type_consume(var.self);
-		if (!is_byte_view)
-			return;
-		std::tuple<uint32_t, uint32_t, bool, bool, std::string> key;
-		byte_buffer_merge_key(var, type, is_readonly, is_interlocked, key);
-		auto mit = hlsl_merged_byte_buffers.find(key);
-		if (mit == hlsl_merged_byte_buffers.end())
-			hlsl_merged_byte_buffers.emplace(std::move(key), var.self);
+		if (is_byte_view)
+			byte_views[std::move(key)].push_back(var.self);
 		else
-			mit->second = std::min(uint32_t(mit->second), uint32_t(var.self));
+			typed_view_count[std::move(key)]++;
 	});
+
+	for (auto &entry : byte_views)
+	{
+		auto &ids = entry.second;
+		size_t siblings = (typed_view_count.count(entry.first) ? typed_view_count[entry.first] : 0u) + ids.size();
+		// Unreferenced views with a sibling on the same binding are dead
+		// declarations; drop them all (the sibling covers every use).
+		bool any_referenced = false;
+		for (auto id : ids)
+			if (storage_buffer_variable_referenced(id))
+				any_referenced = true;
+		if (!any_referenced && siblings > 1)
+		{
+			for (auto id : ids)
+			{
+				hlsl_dropped_byte_views.insert(id);
+				if (getenv("RV_TRACE_CHAIN"))
+					fprintf(stderr, "RVDROP id %u '%s'\n", id, to_name(id).c_str());
+			}
+			continue;
+		}
+		// Keep the canonical (lowest id) byte view per binding for the merge.
+		uint32_t canonical = ids.front();
+		for (auto id : ids)
+			canonical = std::min(canonical, id);
+		hlsl_merged_byte_buffers.emplace(entry.first, canonical);
+	}
 	auto &execution = get_entry_point();
 
 	replace_illegal_names();
@@ -3020,16 +3131,14 @@ void CompilerHLSL::emit_buffer_block(const SPIRVariable &var)
 		// alias views: several byte-addressable variables bound to the same
 		// (set, binding).  D3D rejects the overlapping declarations, and
 		// ByteAddressBuffer.Load<T>() carries its width at the call site, so
-		// a later same-kind byte view is rendered as the first one's name.
-		// dxil-spirv represents multi-width typed buffer access through
-		// alias views: several byte-addressable variables bound to the same
-		// (set, binding).  D3D rejects the overlapping declarations, and
-		// ByteAddressBuffer.Load<T>() carries its width at the call site, so
-		// all views but the canonical one (lowest id) render as its name.
+		// all views but the canonical one (lowest id) render as its name, and
+		// views the emitted code never touches are dropped outright.
 		bool is_byte_view = !is_user_type_structured(var.self) &&
 		                    !is_user_type_append(var.self) && !is_user_type_consume(var.self);
 		if (is_byte_view)
 		{
+			if (hlsl_dropped_byte_views.count(var.self))
+				return; // dead alias view; declaring it would overlap a sibling
 			std::tuple<uint32_t, uint32_t, bool, bool, std::string> merge_key;
 			if (byte_buffer_merge_key(var, type, is_readonly, is_interlocked, merge_key))
 			{
@@ -3039,6 +3148,8 @@ void CompilerHLSL::emit_buffer_block(const SPIRVariable &var)
 					ir.meta[var.self].decoration.alias = to_name(mit->second);
 					return;
 				}
+								// This view survives as the canonical declaration.
+
 			}
 		}
 
@@ -6430,6 +6541,8 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 	// (or a zero literal for lanes beyond the declared width).
 	if (handle_narrow_fetch_extract(instruction))
 		return;
+
+
 
 	// Folded Append()/Consume() call sites and their helper instructions are
 	// emitted by the rewrite paths; suppress the raw forms.

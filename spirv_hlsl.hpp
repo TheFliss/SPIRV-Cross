@@ -26,6 +26,8 @@
 
 #include "spirv_glsl.hpp"
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <tuple>
 #include <utility>
 
@@ -471,8 +473,15 @@ private:
 	// Rebuilt from the IR at the start of every emit_resources pass; the
 	// canonical view is the lowest variable id.
 	std::map<std::tuple<uint32_t, uint32_t, bool, bool, std::string>, uint32_t> hlsl_merged_byte_buffers;
+	// Byte-addressable alias views on one (set, binding): HLSL has no resource
+	// aliases and D3D rejects overlapping declarations.  Views that the
+	// previous emission pass never touched are dropped here; the drop set
+	// accumulates across recompile passes so decisions never regress.
+	using ByteViewKey = std::tuple<uint32_t, uint32_t, bool, bool, std::string>;
+	std::unordered_set<uint32_t> hlsl_dropped_byte_views;
 	bool byte_buffer_merge_key(const SPIRVariable &var, const SPIRType &type, bool is_readonly, bool is_interlocked,
-	                           std::tuple<uint32_t, uint32_t, bool, bool, std::string> &out_key);
+	                           ByteViewKey &out_key);
+	bool storage_buffer_variable_referenced(uint32_t id) const;
 
 	// Narrow-fetch bookkeeping for declared texture types.  When every consumer
 	// of a fetch/read result extracts a single literal component, the call is
