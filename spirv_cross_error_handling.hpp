@@ -72,8 +72,11 @@ public:
 	{
 	}
 };
-
-#define SPIRV_CROSS_THROW(x) throw CompilerError(x)
+#ifdef _MSC_VER
+#include <intrin.h>
+#define __builtin_return_address(x) _ReturnAddress()
+#endif
+#define SPIRV_CROSS_THROW(x) do { fprintf(stderr, "SPIRV_CROSS_THROW '%s' at %p\n", (x), __builtin_return_address(0)); throw CompilerError(x); } while (0)
 #endif
 
 // MSVC 2013 does not have noexcept. We need this for Variant to get move constructor to work correctly

@@ -12667,6 +12667,7 @@ string CompilerGLSL::build_composite_combiner(uint32_t return_type, const uint32
 	                             type.op != OpTypeCooperativeMatrixKHR;
 	bool swizzle_optimization = false;
 
+
 	for (uint32_t i = 0; i < length; i++)
 	{
 		auto *e = maybe_get<SPIRExpression>(elems[i]);
