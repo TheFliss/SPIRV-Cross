@@ -266,6 +266,16 @@ private:
 	std::unordered_map<uint32_t, uint32_t> pending_consume_atomic;   // atomic id -> buffer var
 	std::unordered_map<uint32_t, uint32_t> pending_increment_atomic; // atomic id -> buffer var
 	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> pending_consume_index; // sub id -> {atomic id, buffer var}
+
+	// DXC merges RayQuery template flags with the TraceRayInline call flags and
+	// silently drops bits it does not recognize in the call argument (observed:
+	// TraceRayInline(..., 512u, ...) with a RayQuery<RAY_FLAG_NONE> template
+	// compiles to allocateRayQuery(constRayFlags=0).  DXR titles rely on
+	// reserved-but-meaningful flag bits surviving to the DXIL allocateRayQuery
+	// operand, so remember the flags from OpRayQueryInitializeKHR and emit them
+	// in the template, where dxc preserves them verbatim.
+	bool rayquery_flags_known = false;
+	uint32_t rayquery_template_flags = 0;
 	struct AppendConsumeChain
 	{
 		uint32_t atomic_id = 0;

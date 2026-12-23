@@ -518,6 +518,15 @@ string CompilerHLSL::type_to_glsl(const SPIRType &type, uint32_t id)
 		case SPIRType::AccelerationStructure:
 			return "RaytracingAccelerationStructure";
 		case SPIRType::RayQuery:
+			// Flags collected from the first OpRayQueryInitializeKHR; a zero
+			// value falls back to the default template.
+			// RQ_FLAG_MASK=1 drops the flag bits entirely (RayQuery<RAY_FLAG_NONE>)
+			// as a diagnostic: if the rendered output changes with the mask on,
+			// the reserved flag bits are driver-meaningful after all.
+			if (getenv("RQ_FLAG_MASK"))
+				return "RayQuery<RAY_FLAG_NONE>";
+			if (rayquery_flags_known && rayquery_template_flags)
+				return join("RayQuery<", rayquery_template_flags, "u>");
 			return "RayQuery<RAY_FLAG_NONE>";
 		default:
 			return "???";
@@ -7509,6 +7518,14 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 
 	case OpRayQueryInitializeKHR:
 	{
+		if (!rayquery_flags_known)
+		{
+			if (maybe_get<SPIRConstant>(ops[2]) != nullptr)
+			{
+				rayquery_template_flags = evaluate_constant_u32(ops[2]);
+				rayquery_flags_known = true;
+			}
+		}
 		flush_variable_declaration(ops[0]);
 
 		std::string ray_desc_name = get_unique_identifier();
