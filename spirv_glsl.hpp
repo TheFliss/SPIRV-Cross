@@ -422,6 +422,11 @@ protected:
 	bool current_emitting_switch_fallthrough = false;
 
 	virtual void emit_instruction(const Instruction &instr);
+
+	// Declared texel width of a storage image, when the backend knows it
+	// out of band (e.g. the HLSL texdecl marker); 0 lets the generic
+	// vec4 imageStore widening apply.
+	virtual unsigned get_declared_image_vecsize(uint32_t image_id) const { return 0; }
 	struct TemporaryCopy
 	{
 		uint32_t dst_id;

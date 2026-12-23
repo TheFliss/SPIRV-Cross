@@ -15840,7 +15840,14 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		auto &type = expression_type(ops[0]);
 		auto &value_type = expression_type(ops[2]);
 		auto store_type = value_type;
-		store_type.vecsize = 4;
+		// The HLSL backend carries the declared texel width of storage images
+		// out of band (texdecl marker); GLSL's imageStore always takes a vec4,
+		// but HLSL assignments narrow to the declared type, so honoring the
+		// declared width avoids rendering float4(...).xyzz-style padding.
+		unsigned declared_vecsize = 0;
+		if (auto *backing_var = maybe_get_backing_variable(ops[0]))
+			declared_vecsize = get_declared_image_vecsize(backing_var->self);
+		store_type.vecsize = declared_vecsize && declared_vecsize <= 4 ? declared_vecsize : 4;
 
 		// imageStore only accepts int coords, not uint.
 		auto coord_expr = to_expression(ops[1]);

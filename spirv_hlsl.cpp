@@ -1787,8 +1787,43 @@ SPIRType::BaseType CompilerHLSL::get_builtin_basetype(BuiltIn builtin, SPIRType:
 	}
 }
 
+bool CompilerHLSL::byte_buffer_merge_key(const SPIRVariable &var, const SPIRType &type, bool is_readonly,
+                                         bool is_interlocked,
+                                         std::tuple<uint32_t, uint32_t, bool, bool, std::string> &out_key)
+{
+	out_key = std::make_tuple(get_decoration(var.self, DecorationDescriptorSet),
+	                          get_decoration(var.self, DecorationBinding), is_readonly, is_interlocked,
+	                          type_to_array_glsl(type, var.self));
+	return true;
+}
+
 void CompilerHLSL::emit_resources()
 {
+	// Rebuild the byte-view merge table from the IR every pass: emission runs
+	// per recompile iteration and the canonical selection must not depend on
+	// pass order (lowest variable id wins deterministically).
+	hlsl_merged_byte_buffers.clear();
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+		if (var.storage != StorageClassStorageBuffer && var.storage != StorageClassUniform)
+			return;
+		if (flattened_buffer_blocks.count(var.self))
+			return;
+		auto &type = this->get<SPIRType>(var.basetype);
+		Bitset flags = ir.get_buffer_block_flags(var);
+		bool is_readonly = flags.get(DecorationNonWritable) && !is_hlsl_force_storage_buffer_as_uav(var.self);
+		bool is_interlocked = interlocked_resources.count(var.self) > 0;
+		bool is_byte_view = !is_user_type_structured(var.self) &&
+		                    !is_user_type_append(var.self) && !is_user_type_consume(var.self);
+		if (!is_byte_view)
+			return;
+		std::tuple<uint32_t, uint32_t, bool, bool, std::string> key;
+		byte_buffer_merge_key(var, type, is_readonly, is_interlocked, key);
+		auto mit = hlsl_merged_byte_buffers.find(key);
+		if (mit == hlsl_merged_byte_buffers.end())
+			hlsl_merged_byte_buffers.emplace(std::move(key), var.self);
+		else
+			mit->second = std::min(uint32_t(mit->second), uint32_t(var.self));
+	});
 	auto &execution = get_entry_point();
 
 	replace_illegal_names();
@@ -2980,6 +3015,32 @@ void CompilerHLSL::emit_buffer_block(const SPIRVariable &var)
 		bool is_readonly = flags.get(DecorationNonWritable) && !is_hlsl_force_storage_buffer_as_uav(var.self);
 		bool is_coherent = flags.get(DecorationCoherent) && !is_readonly;
 		bool is_interlocked = interlocked_resources.count(var.self) > 0;
+
+		// dxil-spirv represents multi-width typed buffer access through
+		// alias views: several byte-addressable variables bound to the same
+		// (set, binding).  D3D rejects the overlapping declarations, and
+		// ByteAddressBuffer.Load<T>() carries its width at the call site, so
+		// a later same-kind byte view is rendered as the first one's name.
+		// dxil-spirv represents multi-width typed buffer access through
+		// alias views: several byte-addressable variables bound to the same
+		// (set, binding).  D3D rejects the overlapping declarations, and
+		// ByteAddressBuffer.Load<T>() carries its width at the call site, so
+		// all views but the canonical one (lowest id) render as its name.
+		bool is_byte_view = !is_user_type_structured(var.self) &&
+		                    !is_user_type_append(var.self) && !is_user_type_consume(var.self);
+		if (is_byte_view)
+		{
+			std::tuple<uint32_t, uint32_t, bool, bool, std::string> merge_key;
+			if (byte_buffer_merge_key(var, type, is_readonly, is_interlocked, merge_key))
+			{
+				auto mit = hlsl_merged_byte_buffers.find(merge_key);
+				if (mit != hlsl_merged_byte_buffers.end() && mit->second != var.self)
+				{
+					ir.meta[var.self].decoration.alias = to_name(mit->second);
+					return;
+				}
+			}
+		}
 
 		auto to_structuredbuffer_subtype_name = [this](const SPIRType &parent_type) -> std::string
 		{
@@ -6966,8 +7027,33 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 			pure = force_srv;
 
 			if (var && !subpass_data && !force_srv)
-				imgexpr = remap_swizzle(get<SPIRType>(result_type),
-				                        image_format_to_components(get<SPIRType>(var->basetype).image.format), imgexpr);
+			{
+				// The declared HLSL texel width (texdecl marker) beats the image
+				// format, mirroring OpImageWrite: u28 binds R32f while the
+				// shader declared RWTexture2D<float3>, so the load must yield
+				// float3 and remap_swizzle from image_format_to_components(R32f)
+				// would splat the one real channel (.xxxx), losing y/z.
+				// D3D typed loads return zero for components the format does
+				// not carry, so slots past the declared width widen with zero
+				// literals instead of remap_swizzle's clamp-repeat, which would
+				// fill them with the last real channel.
+				auto &res_type = get<SPIRType>(result_type);
+				unsigned declared_vecsize = get_declared_image_vecsize(var->self);
+				unsigned src_components = declared_vecsize && declared_vecsize <= 4 ?
+				    declared_vecsize :
+				    image_format_to_components(get<SPIRType>(var->basetype).image.format);
+				if (src_components >= res_type.vecsize)
+					imgexpr = remap_swizzle(res_type, src_components, imgexpr);
+				else
+				{
+					string wide = type_to_glsl(res_type) + "(";
+					wide += imgexpr;
+					for (uint32_t comp = src_components; comp < res_type.vecsize; comp++)
+						wide += join(", ", texdecl_zero_literal(res_type.basetype));
+					wide += ")";
+					imgexpr = wide;
+				}
+			}
 		}
 
 		if (var)
@@ -7060,7 +7146,14 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 		{
 			auto &type = get<SPIRType>(var->basetype);
 			auto narrowed_type = get<SPIRType>(type.image.type);
-			narrowed_type.vecsize = image_format_to_components(type.image.format);
+			// The declared HLSL texel width (texdecl marker) beats the image
+			// format: a 3-component UAV has no Vulkan storage format, so its
+			// format is Unknown and format_to_components would pad to 4.
+			unsigned declared_vecsize = get_declared_image_vecsize(var->self);
+			narrowed_type.vecsize =
+			    declared_vecsize && declared_vecsize <= 4 ?
+			        declared_vecsize :
+			        image_format_to_components(type.image.format);
 			value_expr = remap_swizzle(narrowed_type, expression_type(value_id).vecsize, value_expr);
 		}
 
@@ -7924,6 +8017,11 @@ void CompilerHLSL::set_hlsl_force_storage_buffer_as_uav(uint32_t desc_set, uint3
 {
 	SetBindingPair pair = { desc_set, binding };
 	force_uav_buffer_bindings.insert(pair);
+}
+
+unsigned CompilerHLSL::get_declared_image_vecsize(uint32_t image_id) const
+{
+	return get_declared_texture_vecsize(image_id);
 }
 
 unsigned CompilerHLSL::get_declared_texture_vecsize(uint32_t image_id) const

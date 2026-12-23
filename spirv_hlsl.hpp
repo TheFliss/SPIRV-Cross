@@ -25,6 +25,8 @@
 #define SPIRV_HLSL_HPP
 
 #include "spirv_glsl.hpp"
+#include <map>
+#include <tuple>
 #include <utility>
 
 namespace SPIRV_CROSS_NAMESPACE
@@ -461,6 +463,16 @@ private:
 	// The declared texel width of a texture carrying a dxil-spirv
 	// "hlsl.texdecl.<type>.<vecsize>" UserTypeGOOGLE marker, or 0 when absent.
 	unsigned get_declared_texture_vecsize(uint32_t image_id) const;
+	unsigned get_declared_image_vecsize(uint32_t image_id) const override;
+
+	// Merged duplicate byte-addressable alias views (same set/binding/kind),
+	// keyed by (descriptor set, binding, readonly, interlocked, array decl):
+	// dxil-spirv emits several views per typed buffer; D3D rejects overlap.
+	// Rebuilt from the IR at the start of every emit_resources pass; the
+	// canonical view is the lowest variable id.
+	std::map<std::tuple<uint32_t, uint32_t, bool, bool, std::string>, uint32_t> hlsl_merged_byte_buffers;
+	bool byte_buffer_merge_key(const SPIRVariable &var, const SPIRType &type, bool is_readonly, bool is_interlocked,
+	                           std::tuple<uint32_t, uint32_t, bool, bool, std::string> &out_key);
 
 	// Narrow-fetch bookkeeping for declared texture types.  When every consumer
 	// of a fetch/read result extracts a single literal component, the call is
