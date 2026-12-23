@@ -3488,6 +3488,31 @@ string CompilerGLSL::remap_swizzle(const SPIRType &out_type, uint32_t input_comp
 		return join(type_to_glsl(out_type), "(", expr, ")");
 	else
 	{
+		// Fold a swizzle over a plain "identifier.swz" text into one swizzle
+		// (v.z.xx -> v.zz): dxc's -Wconversion flags the chained form as an
+		// implicit truncation, and the fold is semantically identical.
+		size_t dot = expr.rfind('.');
+		if (!getenv("RV_NO_REMAP_FOLD") && dot != string::npos && dot > 0 &&
+		    expr.find('.', dot + 1) == string::npos &&
+		    expr.find_first_of("[](){+*/%<>&|^!, ?:", dot) == string::npos)
+		{
+			size_t swz_len = expr.size() - dot - 1;
+			bool plain = swz_len >= 1 && swz_len <= 4;
+			for (size_t k = dot + 1; k < expr.size() && plain; k++)
+				plain = strchr("xyzw", expr[k]) != nullptr;
+			for (size_t k = 0; k < dot && plain; k++)
+				plain = isalnum(expr[k]) || expr[k] == '_';
+			if (plain)
+			{
+				auto folded = expr.substr(0, dot) + ".";
+				for (uint32_t c = 0; c < out_type.vecsize; c++)
+					folded += expr[dot + 1 + min(c, uint32_t(swz_len - 1))];
+				if (backend.swizzle_is_function && out_type.vecsize > 1)
+					folded += "()";
+				return folded;
+			}
+		}
+
 		// FIXME: This will not work with packed expressions.
 		auto e = enclose_expression(expr) + ".";
 		// Just clamp the swizzle index if we have more outputs than inputs.
@@ -6030,6 +6055,15 @@ string CompilerGLSL::to_atomic_ptr_expression(uint32_t id)
 
 string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 {
+	static const uint32_t rv_te_id = getenv("RV_TRACE_ID") ? uint32_t(atoi(getenv("RV_TRACE_ID"))) : 0u;
+	if (rv_te_id && (id == rv_te_id || id == rv_te_id + 1))
+	{
+		void *ra1 = __builtin_return_address(0);
+		void *ra2 = __builtin_return_address(1);
+		fprintf(stderr, "RVTE read id %u text %.60s ra %p %p\n", id,
+		        ir.ids[id].get_type() == TypeExpression ? get<SPIRExpression>(id).expression.c_str() : "",
+		        ra1, ra2);
+	}
 	auto itr = invalid_expressions.find(id);
 	if (itr != end(invalid_expressions))
 		handle_invalid_expression(id);
@@ -14301,14 +14335,74 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			should_fwd = should_forward(vec0);
 			trivial_forward = should_suppress_usage_tracking(vec0);
 
+			// Fold a swizzle of a swizzle (v.z.xx) into one swizzle (v.zz).
+			// dxc's -Wconversion flags the chained form as an implicit
+			// truncation, and the fold is semantically identical.
+			uint32_t fold_base = 0;
+			string fold_text;
+			string fold_swz;
+			if (getenv("RV_NO_SHUFFLE_FOLD"))
+			{
+				// disabled for bisection
+			}
+			else {
+				auto *e0 = maybe_get<SPIRExpression>(vec0);
+				if (e0 && !has_extended_decoration(vec0, SPIRVCrossDecorationPhysicalTypePacked))
+				{
+					const string &s = e0->expression;
+					auto pure_swz_suffix = [&](size_t dot) -> bool {
+						if (dot == string::npos || dot == 0 || s.find('.', dot + 1) != string::npos ||
+						    s.find('[', dot) != string::npos || s.find('(', dot) != string::npos ||
+						    s.size() - dot - 1 == 0 || s.size() - dot - 1 > 4)
+							return false;
+						for (size_t k = dot + 1; k < s.size(); k++)
+							if (!strchr("xyzw", s[k]))
+								return false;
+						return true;
+					};
+					if (e0->base_expression &&
+					    !has_extended_decoration(e0->base_expression, SPIRVCrossDecorationPhysicalTypePacked))
+					{
+						auto &bt = expression_type(e0->base_expression);
+						if (bt.columns == 0 && bt.array.empty() && bt.vecsize <= 4 && pure_swz_suffix(s.find('.')))
+						{
+							fold_base = e0->base_expression;
+							fold_swz = s.substr(s.find('.') + 1);
+						}
+					}
+					else
+					{
+						// A full "identifier.swz" text: fold when the prefix is a
+						// plain identifier, so the result stays one clean swizzle.
+						size_t dot = s.rfind('.');
+						if (pure_swz_suffix(dot))
+						{
+							bool plain = dot > 0 && (isalpha(s[0]) || s[0] == '_');
+							for (size_t k = 1; k < dot && plain; k++)
+								plain = isalnum(s[k]) || s[k] == '_';
+							if (plain)
+							{
+								fold_text = s.substr(0, dot);
+								fold_swz = s.substr(dot + 1);
+							}
+						}
+					}
+				}
+			}
+
 			// We only source from first vector, so can use swizzle.
 			// If the vector is packed, unpack it before applying a swizzle (needed for MSL)
-			expr += to_enclosed_unpacked_expression(vec0);
+			if (fold_base)
+				expr += to_enclosed_unpacked_expression(fold_base);
+			else if (!fold_text.empty())
+				expr += fold_text;
+			else
+				expr += to_enclosed_unpacked_expression(vec0);
 			expr += ".";
 			for (uint32_t i = 0; i < length; i++)
 			{
 				assert(elems[i] != 0xffffffffu);
-				expr += index_to_swizzle(elems[i]);
+				expr += fold_swz.empty() ? index_to_swizzle(elems[i]) : string(1, fold_swz[elems[i]]);
 			}
 
 			if (backend.swizzle_is_function && length > 1)

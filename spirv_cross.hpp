@@ -599,6 +599,9 @@ protected:
 
 	uint32_t *stream_mutable(const Instruction &instr) const
 	{
+		if (getenv("RV_MUTATE_WATCH"))
+			fprintf(stderr, "RVMUT op %u res %u caller %p\n", instr.op,
+			        instr.length > 1 ? stream(instr)[1] : 0u, __builtin_return_address(0));
 		return const_cast<uint32_t *>(stream(instr));
 	}
 
