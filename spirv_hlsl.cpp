@@ -1966,8 +1966,19 @@ void CompilerHLSL::emit_resources()
 
 	bool emitted = false;
 
-	// Output UBOs and SSBOs
-	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+	// T/U resources (storage buffers + uniform constants) must interleave in
+	// the ORIGINAL DXIL declaration order: dxil-spirv creates the SPIR-V
+	// variables in the original resource-binding sequence (the metadata's
+	// resource id order), so emitting in ascending variable id makes the
+	// decompiled HLSL declare resources exactly like the original shader and
+	// the recompiled DXIL keeps the original T#/U# slot numbering.  A loader
+	// that caches descriptor slots by index (instead of binding by
+	// register/space) then sees the same resources it saw originally.
+	// Upstream renders buffers and uniform constants in two separate class
+	// passes, which reshuffles the sequence; here they share one pass.
+	bool skip_separate_image_sampler = !combined_image_samplers.empty() || hlsl_options.shader_model <= 30;
+	SmallVector<std::pair<uint32_t, bool>> ordered_tu_resources; // (variable id, is_buffer_block)
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
 		auto &type = this->get<SPIRType>(var.basetype);
 
 		bool is_block_storage = type.storage == StorageClassStorageBuffer || type.storage == StorageClassUniform;
@@ -1976,11 +1987,40 @@ void CompilerHLSL::emit_resources()
 
 		if (var.storage != StorageClassFunction && type.pointer && is_block_storage && !is_hidden_variable(var) &&
 		    has_block_flags)
-		{
-			emit_buffer_block(var);
-			emitted = true;
-		}
+			ordered_tu_resources.push_back({ id, true });
 	});
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+		auto &type = this->get<SPIRType>(var.basetype);
+
+		// If we're remapping separate samplers and images, only emit the combined samplers.
+		if (skip_separate_image_sampler)
+		{
+			// Sampler buffers are always used without a sampler, and they will also work in regular D3D.
+			bool sampler_buffer = type.basetype == SPIRType::Image && type.image.dim == DimBuffer;
+			bool separate_image = type.basetype == SPIRType::Image && type.image.sampled == 1;
+			bool separate_sampler = type.basetype == SPIRType::Sampler;
+			if (!sampler_buffer && (separate_image || separate_sampler))
+				return;
+		}
+
+		if (var.storage != StorageClassFunction && !is_builtin_variable(var) && !var.remapped_variable &&
+		    type.pointer && (type.storage == StorageClassUniformConstant || type.storage == StorageClassAtomicCounter) &&
+		    !is_hidden_variable(var))
+			ordered_tu_resources.push_back({ id, false });
+	});
+	std::stable_sort(begin(ordered_tu_resources), end(ordered_tu_resources),
+	                 [](const std::pair<uint32_t, bool> &a, const std::pair<uint32_t, bool> &b) {
+		                 return a.first < b.first;
+	                 });
+	for (auto &entry : ordered_tu_resources)
+	{
+		auto &var = get<SPIRVariable>(entry.first);
+		if (entry.second)
+			emit_buffer_block(var);
+		else
+			emit_uniform(var);
+		emitted = true;
+	}
 
 	// Output push constant blocks
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
@@ -1999,32 +2039,6 @@ void CompilerHLSL::emit_resources()
 		statement("uniform float4 gl_HalfPixel;");
 		emitted = true;
 	}
-
-	bool skip_separate_image_sampler = !combined_image_samplers.empty() || hlsl_options.shader_model <= 30;
-
-	// Output Uniform Constants (values, samplers, images, etc).
-	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
-		auto &type = this->get<SPIRType>(var.basetype);
-
-		// If we're remapping separate samplers and images, only emit the combined samplers.
-		if (skip_separate_image_sampler)
-		{
-			// Sampler buffers are always used without a sampler, and they will also work in regular D3D.
-			bool sampler_buffer = type.basetype == SPIRType::Image && type.image.dim == DimBuffer;
-			bool separate_image = type.basetype == SPIRType::Image && type.image.sampled == 1;
-			bool separate_sampler = type.basetype == SPIRType::Sampler;
-			if (!sampler_buffer && (separate_image || separate_sampler))
-				return;
-		}
-
-		if (var.storage != StorageClassFunction && !is_builtin_variable(var) && !var.remapped_variable &&
-		    type.pointer && (type.storage == StorageClassUniformConstant || type.storage == StorageClassAtomicCounter) &&
-		    !is_hidden_variable(var))
-		{
-			emit_uniform(var);
-			emitted = true;
-		}
-	});
 
 	if (emitted)
 		statement("");
@@ -6882,10 +6896,6 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
-	case OpFRem:
-		emit_binary_func_op(ops[0], ops[1], ops[2], ops[3], "fmod");
-		break;
-
 	case OpImage:
 	{
 		uint32_t result_type = ops[0];
@@ -7397,6 +7407,7 @@ void CompilerHLSL::emit_instruction(const Instruction &instruction)
 		emit_assoc_binary_op(instruction, "/", 3u);
 		break;
 
+	case OpFRem:
 	case OpSRem:
 	case OpUMod:
 	case OpSMod:
