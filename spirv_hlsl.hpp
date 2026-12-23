@@ -472,6 +472,15 @@ private:
 	// Returns true if the specified ID has a UserTypeGOOGLE decoration for StructuredBuffer or RWStructuredBuffer resources.
 	bool is_user_type_structured(uint32_t id) const override;
 
+	// Returns true when the specified ID is a dxil-spirv synthesized
+	// "byte address >> log2(element size)" byte-view index (marked
+	// "hlsl.byteindex" with UserTypeGOOGLE), or an OpIAdd chain built on top
+	// of one.  On success, operand_id is the original byte address id and
+	// elem_delta the additional element count of the chain.
+	bool byte_view_index_is_synthetic_shift(uint32_t id, uint32_t &operand_id, uint32_t &elem_delta) const;
+	mutable std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> hlsl_byteindex_shift_operands;
+	mutable bool hlsl_byteindex_scanned = false;
+
 	// The declared texel width of a texture carrying a dxil-spirv
 	// "hlsl.texdecl.<type>.<vecsize>" UserTypeGOOGLE marker, or 0 when absent.
 	unsigned get_declared_texture_vecsize(uint32_t image_id) const;

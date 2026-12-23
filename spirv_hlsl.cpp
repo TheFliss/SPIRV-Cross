@@ -6043,6 +6043,102 @@ void CompilerHLSL::emit_store(const Instruction &instruction)
 		CompilerGLSL::emit_instruction(instruction);
 }
 
+// Resolve the operand of a dxil-spirv synthesized byte->element shift from
+// the raw SPIR-V module.  Scanning ir.spirv is exact (no reliance on the
+// rendered expression text); the scan runs once and is cached.
+//
+// Component-offset chains ("OpIAdd(shift, k)") are resolved too: their byte
+// address is the same operand plus k * element-size (the element size is
+// applied by the caller, which knows the view's array stride).
+bool CompilerHLSL::byte_view_index_is_synthetic_shift(uint32_t id, uint32_t &operand_id, uint32_t &elem_delta) const
+{
+	if (!hlsl_byteindex_scanned)
+	{
+		hlsl_byteindex_scanned = true;
+		const std::vector<uint32_t> &words = ir.spirv;
+		size_t i = 5; // skip header
+		size_t n = words.size();
+		// First pass: shift result -> operand ("hlsl.byteindex" marked).
+		std::unordered_map<uint32_t, uint32_t> shift_operands;
+		while (i < n)
+		{
+			uint32_t wc = words[i] >> 16;
+			uint32_t op = words[i] & 0xffff;
+			if (wc == 0)
+				break;
+			if (op == OpShiftRightLogical && i + 4 < n &&
+			    has_decoration(words[i + 2], DecorationUserTypeGOOGLE) &&
+			    get_decoration_string(words[i + 2], DecorationUserTypeGOOGLE) == "hlsl.byteindex")
+				shift_operands[words[i + 2]] = words[i + 3];
+			i += wc;
+		}
+		// Direct shifts carry zero element delta.
+		for (auto &kv : shift_operands)
+			hlsl_byteindex_shift_operands.emplace(kv.first, std::make_pair(kv.second, 0u));
+
+		// Second pass: OpIAdd(shift, const) chains, resolved transitively so
+		// dxil-spirv component offsets of any depth map back to byte units.
+		for (int pass = 0; pass < 4; pass++)
+		{
+			bool changed = false;
+			i = 5;
+			while (i < n)
+			{
+				uint32_t wc = words[i] >> 16;
+				uint32_t op = words[i] & 0xffff;
+				if (wc == 0)
+					break;
+				if (op == OpIAdd && i + 4 < n && hlsl_byteindex_shift_operands.count(words[i + 2]) == 0)
+				{
+					uint32_t base = 0, delta = 0;
+					uint32_t a = words[i + 3], b = words[i + 4];
+					for (int which = 0; which < 2 && !base; which++)
+					{
+						uint32_t shift_id = which ? b : a;
+						uint32_t other = which ? a : b;
+						uint32_t sub_base = 0, sub_delta = 0;
+						auto sitr = shift_operands.find(shift_id);
+						if (sitr != end(shift_operands))
+						{
+							sub_base = sitr->second;
+							sub_delta = 0;
+						}
+						else
+						{
+							auto aitr = hlsl_byteindex_shift_operands.find(shift_id);
+							if (aitr == end(hlsl_byteindex_shift_operands))
+								continue;
+							sub_base = aitr->second.first;
+							sub_delta = aitr->second.second;
+						}
+						// The other operand must be a literal constant.
+						auto *c = maybe_get<SPIRConstant>(other);
+						if (!c)
+							continue;
+						base = sub_base;
+						delta = sub_delta + c->scalar();
+					}
+					if (base)
+					{
+						hlsl_byteindex_shift_operands[words[i + 2]] = { base, delta };
+						changed = true;
+					}
+				}
+				i += wc;
+			}
+			if (!changed)
+				break;
+		}
+	}
+
+	auto itr = hlsl_byteindex_shift_operands.find(id);
+	if (itr == end(hlsl_byteindex_shift_operands))
+		return false;
+	operand_id = itr->second.first;
+	elem_delta = itr->second.second;
+	return true;
+}
+
 void CompilerHLSL::emit_access_chain(const Instruction &instruction)
 {
 	auto ops = stream(instruction);
@@ -6110,9 +6206,55 @@ void CompilerHLSL::emit_access_chain(const Instruction &instruction)
 			array_stride = chain->array_stride;
 		}
 
-		auto offsets = flattened_access_chain_offset(*basetype, &ops[3 + to_plain_buffer_length],
-		                                             length - 3 - to_plain_buffer_length, 0, 1, &row_major_matrix,
-		                                             &matrix_stride, &array_stride);
+		// dxil-spirv marks its synthesized "byte address >> log2(element size)"
+		// byte-view element indices with "hlsl.byteindex".  The byte address is
+		// the shift operand itself: printing "(addr)" instead of the flattened
+		// "((addr) >> log2(elemsize)) * elemsize" reproduces the original DXIL
+		// addressing exactly (rawBufferLoad alignment already guarantees the
+		// low bits are zero), and dxc recompiles it without a masking AND.
+		uint32_t byte_index_operand = 0;
+		uint32_t byte_index_delta = 0;
+		uint32_t index_count = length - 3 - to_plain_buffer_length;
+		std::pair<std::string, uint32_t> offsets;
+		bool synthetic_byte_index = false;
+		if (index_count >= 1)
+		{
+			// Every index below the element index must be a constant member
+			// selection; otherwise the flattened path handles the whole chain.
+			bool leading_constant = true;
+			for (uint32_t k = 0; k + 1 < index_count; k++)
+			{
+				if (!maybe_get<SPIRConstant>(ops[3 + to_plain_buffer_length + k]))
+				{
+					leading_constant = false;
+					break;
+				}
+			}
+			uint32_t elemsize = 1;
+			if (leading_constant && index_count >= 2)
+				elemsize = type_struct_member_array_stride(*basetype, evaluate_constant_u32(ops[3 + to_plain_buffer_length]));
+			synthetic_byte_index =
+			    leading_constant &&
+			    byte_view_index_is_synthetic_shift(ops[3 + to_plain_buffer_length + index_count - 1], byte_index_operand,
+			                                       byte_index_delta);
+			if (synthetic_byte_index)
+			{
+				// Follow the flattened convention: the dynamic part ends with
+				// " + " and the static offset is appended verbatim.
+				std::string dynamic = to_enclosed_expression(byte_index_operand, false);
+				if (byte_index_delta)
+					dynamic = join(dynamic, " + ", byte_index_delta * elemsize);
+				offsets.first = join(dynamic, " + ");
+				offsets.second = index_count > 1 ?
+				                 flattened_access_chain_offset(*basetype, &ops[3 + to_plain_buffer_length], index_count - 1,
+				                                               0, 1, &row_major_matrix, &matrix_stride, &array_stride).second :
+				                 0u;
+			}
+		}
+		if (!synthetic_byte_index)
+			offsets = flattened_access_chain_offset(*basetype, &ops[3 + to_plain_buffer_length],
+			                                        length - 3 - to_plain_buffer_length, 0, 1, &row_major_matrix,
+			                                        &matrix_stride, &array_stride);
 
 		auto &e = set<SPIRAccessChain>(ops[1], ops[0], type.storage, base, offsets.first, offsets.second);
 		e.row_major_matrix = row_major_matrix;
