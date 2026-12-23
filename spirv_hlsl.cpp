@@ -2200,8 +2200,17 @@ void CompilerHLSL::emit_resources()
 		sort(output_variables.begin(), output_variables.end(), variable_compare);
 		require_output = !(is_mesh_shader || execution.model == ExecutionModelGeometry);
 
+		// dxc always assigns SV_Position the first output row of a vertex
+		// shader, whatever the declaration order of the original struct was.
+		// Emit the builtin outputs before the interface variables so a
+		// recompilation regenerates the original OSG1 register assignment
+		// instead of shifting every row down by one.
+		const bool builtins_first = execution.model == ExecutionModelVertex;
+
 		statement(is_mesh_shader ? "struct gl_MeshPerVertexEXT" : "struct SPIRV_Cross_Output");
 		begin_scope();
+		if (builtins_first)
+			emit_builtin_outputs_in_struct();
 		for (auto &var : output_variables)
 		{
 			if (is_per_primitive_variable(*var.var))
@@ -2213,7 +2222,8 @@ void CompilerHLSL::emit_resources()
 			else
 				emit_interface_block_in_struct(*var.var, active_outputs);
 		}
-		emit_builtin_outputs_in_struct();
+		if (!builtins_first)
+			emit_builtin_outputs_in_struct();
 		if (!is_mesh_shader)
 			emit_builtin_primitive_outputs_in_struct();
 		end_scope_decl();
@@ -7952,8 +7962,7 @@ void CompilerHLSL::validate_shader_model()
 
 string CompilerHLSL::compile()
 {
-	ir.fixup_reserved_names();
-	scan_append_consume_patterns();
+	ir.fixup_reserved_names(); scan_append_consume_patterns();
 
 	// Do not deal with ES-isms like precision, older extensions and such.
 	options.es = false;
